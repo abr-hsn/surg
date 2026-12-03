@@ -263,7 +263,7 @@ describe("surg-bench 3-harness usage harvesting, overhead separation & git-sync"
             type: "token_count",
             info: {
               last_token_usage: {
-                input_tokens: 800,
+                input_tokens: 5000,
                 cached_input_tokens: 4200,
                 cache_write_input_tokens: 0,
                 output_tokens: 600,
@@ -338,8 +338,8 @@ describe("surg-bench 3-harness usage harvesting, overhead separation & git-sync"
     );
     assert.equal(h2.newTurnsWritten, 0);
 
-    // Check v_model_efficiency SQL view separates net vs overhead cleanly
-    const eff = JSON.parse(runCli(["sql", "SELECT harness, model, net_turns, overhead_turns, net_thinking, net_total, overhead_total FROM v_model_efficiency ORDER BY harness"], env).stdout);
+    // Check v_model_efficiency SQL view separates net vs overhead cleanly & normalizes Codex inclusive input_tokens
+    const eff = JSON.parse(runCli(["sql", "SELECT harness, model, net_turns, overhead_turns, net_input, net_cache_read, cache_read_pct, net_thinking, net_total, overhead_total FROM v_model_efficiency ORDER BY harness"], env).stdout);
     assert.equal(eff.count, 3);
     const agyRow = eff.rows.find((r) => r.harness === "antigravity");
     const clRow = eff.rows.find((r) => r.harness === "claude");
@@ -351,6 +351,8 @@ describe("surg-bench 3-harness usage harvesting, overhead separation & git-sync"
     assert.equal(clRow.overhead_turns, 1);
     assert.equal(clRow.net_thinking, 120);
     assert.equal(cxRow.net_turns, 1);
+    assert.equal(cxRow.net_input, 800); // 5000 inclusive - 4200 cached
+    assert.equal(cxRow.cache_read_pct, 84); // 4200 / 5000 = 84%
     assert.equal(cxRow.net_thinking, 250);
 
     // Report JSON + HTML + Markdown

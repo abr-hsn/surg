@@ -1182,9 +1182,11 @@ function parseCodexFile(filePath, sinceMs) {
 
       const u = last || tot;
       if (!u) continue;
-      const inputTok = u.input_tokens || 0;
+      const rawInput = u.input_tokens || 0;
       const cacheRead = u.cached_input_tokens || 0;
       const cacheWrite = u.cache_write_input_tokens || 0;
+      // OpenAI/Codex input_tokens is inclusive of cached_input_tokens; normalize to uncached input
+      const inputTok = Math.max(0, rawInput - cacheRead);
       const outputTok = u.output_tokens || 0;
       const thinkTok = u.reasoning_output_tokens || 0;
       const totalTok = u.total_tokens || inputTok + cacheRead + cacheWrite + outputTok;

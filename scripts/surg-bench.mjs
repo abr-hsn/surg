@@ -35,10 +35,11 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const SCHEMA_VERSION = 2;
-const DEFAULT_SKILL_VERSION = "1.1.0";
+const SCHEMA_VERSION = 3;
+const DEFAULT_SKILL_VERSION = "2.0.0";
 const IS_WINDOWS = process.platform === "win32";
 const USER_CONFIG_PATH = path.join(os.homedir(), ".surg-config.json");
+const MAX_ACTIVE_LESSONS_PER_PROJECT = 10;
 
 const TEST_INFRA_RE =
   /(^|\/)(conftest\.py|pytest\.ini|setup\.cfg|jest\.config\.[^/]+|vitest\.config\.[^/]+|playwright\.config\.[^/]+|cypress\.config\.[^/]+|package\.json|pyproject\.toml)$/i;
@@ -51,6 +52,61 @@ const FORBIDDEN_RULES = [
 ];
 
 const BENCH_CALL_RE = /surg-bench\.mjs/i;
+const BENCH_GATE_RE = /surg-bench\.mjs["']?\s+(?:baseline|audit|oracle|capsule|recon)\b/i;
+const EXPLICIT_RUN_RE = /--run(?:=|\s+)(run_[A-Za-z0-9_]+)/;
+
+// Optional proxy weights normalized to Frontier = 1.0 (override in rates.json under "quota_weights").
+// Always reported alongside primary per-pool token metrics, never as a substitute.
+const DEFAULT_QUOTA_WEIGHTS = {
+  "claude-opus": 1.0,
+  "gemini-4-neon": 1.0,
+  "gpt-6.2-astra": 1.0,
+  "gpt-6-astra": 1.0,
+  "gpt-6.1-terra": 1.0,
+  "claude-sonnet": 0.2,
+  "claude-fable": 0.2,
+  "gpt-6.2-sol": 0.2,
+  "gpt-6.1-sol": 0.2,
+  "gpt-6-sol": 0.2,
+  "gemini-4-carbon": 0.2,
+  "claude-haiku": 0.06,
+  "gemini-4-hydrogen": 0.06,
+  "gpt-6-luna": 0.06,
+  "gpt-5.6-luna": 0.06,
+  "codex-auto-review": 0.1,
+};
+
+function classifyBenchCall(text) {
+  if (!text || !BENCH_CALL_RE.test(text)) return null;
+  return BENCH_GATE_RE.test(text) ? "gate" : "telemetry";
+}
+
+function extractExplicitRunId(text) {
+  if (!text) return null;
+  const m = EXPLICIT_RUN_RE.exec(String(text));
+  return m ? m[1] : null;
+}
+
+/** Wilson score 95% confidence interval for a binomial proportion. */
+function wilsonCI(successes, total, z = 1.96) {
+  if (!total || total <= 0) {
+    return { n: 0, successes: 0, ratePct: null, loPct: null, hiPct: null, sufficient: false };
+  }
+  const p = successes / total;
+  const z2 = z * z;
+  const denom = 1 + z2 / total;
+  const center = (p + z2 / (2 * total)) / denom;
+  const half = (z * Math.sqrt((p * (1 - p) + z2 / (4 * total)) / total)) / denom;
+  const clamp = (v) => Math.round(Math.max(0, Math.min(1, v)) * 1000) / 10;
+  return {
+    n: total,
+    successes,
+    ratePct: clamp(p),
+    loPct: clamp(center - half),
+    hiPct: clamp(center + half),
+    sufficient: total >= 10,
+  };
+}
 
 // --- Store Resolution ---
 
@@ -128,6 +184,7 @@ function ensureStoreDirs() {
     ...info,
     eventsDir,
     baselinesDir,
+    replaysDir: path.join(info.dir, "replays"),
     dbPath: path.join(info.dir, "surg.sqlite"),
     ratesPath: path.join(info.dir, "rates.json"),
   };
@@ -171,14 +228,32 @@ function appendEventFast(event) {
 
 // --- Pricing Table (rates.json: USD per 1M tokens) ---
 
-function loadRates(store) {
-  if (!existsSync(store.ratesPath)) return {};
+function loadRatesConfig(store) {
+  if (!existsSync(store.ratesPath)) return { models: {}, quota_weights: DEFAULT_QUOTA_WEIGHTS };
   try {
     const raw = JSON.parse(readFileSync(store.ratesPath, "utf8"));
-    return raw.models || raw || {};
+    return {
+      models: raw.models || raw || {},
+      quota_weights: { ...DEFAULT_QUOTA_WEIGHTS, ...(raw.quota_weights || {}) },
+    };
   } catch {
-    return {};
+    return { models: {}, quota_weights: DEFAULT_QUOTA_WEIGHTS };
   }
+}
+
+function loadRates(store) {
+  return loadRatesConfig(store).models;
+}
+
+function computeQuotaFeuProxy(turn, quotaWeights = DEFAULT_QUOTA_WEIGHTS) {
+  const w = matchModelRate(turn.model, quotaWeights);
+  if (typeof w !== "number" || !Number.isFinite(w)) return null;
+  const weightedTok =
+    (turn.input_tokens || 0) * 1.0 +
+    (turn.cache_read_tokens || 0) * 0.1 +
+    (turn.cache_write_tokens || 0) * 1.25 +
+    (turn.output_tokens || 0) * 5.0;
+  return Math.round(weightedTok * w * 100) / 100;
 }
 
 function matchModelRate(model, rates) {
@@ -311,7 +386,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   estimated_cost_usd REAL,
   tags_json TEXT,
   note TEXT,
-  source_file TEXT
+  source_file TEXT,
+  base_sha TEXT,
+  rework_within_14d INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS llm_turns (
@@ -345,7 +422,12 @@ CREATE TABLE IF NOT EXISTS llm_turns (
   role_in_run TEXT,
   estimated_cost_usd REAL,
   cost_source TEXT,
-  source_file TEXT
+  source_file TEXT,
+  origin TEXT,
+  bench_call_kind TEXT,
+  rate_limit_primary_pct REAL,
+  rate_limit_secondary_pct REAL,
+  quota_feu REAL
 );
 
 CREATE TABLE IF NOT EXISTS annotations (
@@ -367,6 +449,33 @@ CREATE TABLE IF NOT EXISTS annotations (
   patch_json TEXT
 );
 
+CREATE TABLE IF NOT EXISTS lessons (
+  lesson_id TEXT PRIMARY KEY,
+  project TEXT NOT NULL,
+  rule TEXT NOT NULL,
+  evidence_runs_json TEXT NOT NULL DEFAULT '[]',
+  check_cmd TEXT,
+  dep_spec TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  retired_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS replay_runs (
+  event_id TEXT PRIMARY KEY,
+  timestamp TEXT NOT NULL,
+  replay_set TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  variant TEXT NOT NULL,
+  run_id TEXT,
+  passed INTEGER NOT NULL,
+  driver_tokens INTEGER,
+  worker_tokens INTEGER,
+  duration_ms INTEGER,
+  note TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_timestamp ON tasks(timestamp);
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project);
 CREATE INDEX IF NOT EXISTS idx_tasks_run ON tasks(run_id);
@@ -377,7 +486,11 @@ CREATE INDEX IF NOT EXISTS idx_turns_run ON llm_turns(matched_run_id);
 CREATE INDEX IF NOT EXISTS idx_turns_overhead ON llm_turns(is_bench_overhead);
 CREATE INDEX IF NOT EXISTS idx_annotations_event ON annotations(target_event_id);
 CREATE INDEX IF NOT EXISTS idx_annotations_run ON annotations(target_run_id);
+CREATE INDEX IF NOT EXISTS idx_lessons_project ON lessons(project, status);
+CREATE INDEX IF NOT EXISTS idx_replay_set ON replay_runs(replay_set, task_id, variant);
+`;
 
+const SQL_VIEWS = `
 DROP VIEW IF EXISTS v_tasks;
 CREATE VIEW v_tasks AS
 SELECT
@@ -391,6 +504,8 @@ SELECT
   (SELECT COUNT(*) FROM llm_turns u WHERE u.matched_run_id = t.run_id AND u.is_bench_overhead = 0) AS harvested_net_turns,
   (SELECT COALESCE(SUM(u.total_tokens), 0) FROM llm_turns u WHERE u.matched_run_id = t.run_id AND u.is_bench_overhead = 0) AS harvested_net_tokens,
   (SELECT COALESCE(SUM(u.total_tokens), 0) FROM llm_turns u WHERE u.matched_run_id = t.run_id AND u.is_bench_overhead = 1) AS harvested_overhead_tokens,
+  (SELECT COALESCE(SUM(u.total_tokens), 0) FROM llm_turns u WHERE u.matched_run_id = t.run_id AND u.role_in_run = 'driver' AND u.is_bench_overhead = 0) AS harvested_driver_tokens,
+  (SELECT COALESCE(SUM(u.total_tokens), 0) FROM llm_turns u WHERE u.matched_run_id = t.run_id AND u.role_in_run = 'worker' AND u.is_bench_overhead = 0) AS harvested_worker_tokens,
   COALESCE(
     (SELECT a.estimated_cost_usd FROM annotations a
       WHERE (a.target_event_id = t.event_id OR (t.run_id IS NOT NULL AND a.target_run_id = t.run_id))
@@ -405,10 +520,13 @@ CREATE VIEW v_daily_usage AS
 SELECT
   substr(timestamp, 1, 10) AS day,
   harness,
+  COALESCE(origin, harness) AS origin,
   COALESCE(model, '(unknown)') AS model,
   COALESCE(project, '(unknown)') AS project,
   COUNT(*) AS gross_turns,
   SUM(CASE WHEN is_bench_overhead = 0 THEN 1 ELSE 0 END) AS net_turns,
+  SUM(CASE WHEN bench_call_kind = 'gate' THEN 1 ELSE 0 END) AS gate_turns,
+  SUM(CASE WHEN is_bench_overhead = 1 AND COALESCE(bench_call_kind, 'telemetry') != 'gate' THEN 1 ELSE 0 END) AS telemetry_turns,
   SUM(CASE WHEN is_bench_overhead = 1 THEN 1 ELSE 0 END) AS overhead_turns,
   SUM(CASE WHEN is_bench_overhead = 0 THEN input_tokens ELSE 0 END) AS net_input_tokens,
   SUM(CASE WHEN is_bench_overhead = 0 THEN cache_read_tokens ELSE 0 END) AS net_cache_read_tokens,
@@ -421,7 +539,7 @@ SELECT
   ROUND(SUM(CASE WHEN is_bench_overhead = 0 THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 6) AS net_cost_usd,
   ROUND(SUM(CASE WHEN is_bench_overhead = 1 THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 6) AS overhead_cost_usd
 FROM llm_turns
-GROUP BY day, harness, model, project
+GROUP BY day, harness, origin, model, project
 ORDER BY day DESC, gross_total_tokens DESC;
 
 DROP VIEW IF EXISTS v_model_efficiency;
@@ -431,6 +549,7 @@ SELECT
   COALESCE(model, '(unknown)') AS model,
   COUNT(*) AS gross_turns,
   SUM(CASE WHEN is_bench_overhead = 0 THEN 1 ELSE 0 END) AS net_turns,
+  SUM(CASE WHEN bench_call_kind = 'gate' THEN 1 ELSE 0 END) AS gate_turns,
   SUM(CASE WHEN is_bench_overhead = 1 THEN 1 ELSE 0 END) AS overhead_turns,
   SUM(CASE WHEN is_bench_overhead = 0 THEN input_tokens ELSE 0 END) AS net_input,
   SUM(CASE WHEN is_bench_overhead = 0 THEN cache_read_tokens ELSE 0 END) AS net_cache_read,
@@ -439,6 +558,8 @@ SELECT
   SUM(CASE WHEN is_bench_overhead = 0 THEN thinking_tokens ELSE 0 END) AS net_thinking,
   SUM(CASE WHEN is_bench_overhead = 0 THEN total_tokens ELSE 0 END) AS net_total,
   SUM(CASE WHEN is_bench_overhead = 1 THEN total_tokens ELSE 0 END) AS overhead_total,
+  ROUND(AVG(CASE WHEN is_bench_overhead = 0 THEN (input_tokens + cache_read_tokens + cache_write_tokens) / 1000.0 END), 1) AS avg_ctx_k,
+  ROUND(MAX(CASE WHEN is_bench_overhead = 0 THEN (input_tokens + cache_read_tokens + cache_write_tokens) / 1000.0 END), 1) AS peak_ctx_k,
   ROUND(
     CASE WHEN SUM(input_tokens + cache_read_tokens + cache_write_tokens) > 0
       THEN 100.0 * SUM(cache_read_tokens) / SUM(input_tokens + cache_read_tokens + cache_write_tokens)
@@ -455,6 +576,21 @@ GROUP BY harness, model
 ORDER BY net_total DESC;
 `;
 
+function ensureColumn(db, table, col, ddl) {
+  const existing = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+  if (!existing.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+}
+
+function migrateSchema(db) {
+  ensureColumn(db, "tasks", "base_sha", "TEXT");
+  ensureColumn(db, "tasks", "rework_within_14d", "INTEGER");
+  ensureColumn(db, "llm_turns", "origin", "TEXT");
+  ensureColumn(db, "llm_turns", "bench_call_kind", "TEXT");
+  ensureColumn(db, "llm_turns", "rate_limit_primary_pct", "REAL");
+  ensureColumn(db, "llm_turns", "rate_limit_secondary_pct", "REAL");
+  ensureColumn(db, "llm_turns", "quota_feu", "REAL");
+}
+
 function boolToInt(v) {
   if (v === true || v === 1) return 1;
   if (v === false || v === 0) return 0;
@@ -470,6 +606,8 @@ function openDb(store, { rebuild = false } = {}) {
   }
   const db = new DatabaseSync(store.dbPath);
   db.exec(SQL_SCHEMA);
+  migrateSchema(db);
+  db.exec(SQL_VIEWS);
   return db;
 }
 
@@ -543,7 +681,7 @@ function ingestEventIntoDb(db, ev, sourceName) {
         driver_turns, worker_turns,
         driver_input_tokens, driver_cached_tokens, driver_output_tokens,
         worker_input_tokens, worker_cached_tokens, worker_output_tokens,
-        estimated_cost_usd, tags_json, note, source_file
+        estimated_cost_usd, tags_json, note, source_file, base_sha, rework_within_14d
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?,
@@ -556,7 +694,7 @@ function ingestEventIntoDb(db, ev, sourceName) {
         ?, ?,
         ?, ?, ?,
         ?, ?, ?,
-        ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?
       )
     `).run(
       ev.event_id,
@@ -603,6 +741,8 @@ function ingestEventIntoDb(db, ev, sourceName) {
       JSON.stringify(ev.tags || []),
       ev.note || null,
       sourceName,
+      ev.base_sha || null,
+      boolToInt(ev.rework_within_14d),
     );
   } else if (ev.kind === "llm_turn") {
     db.prepare(`
@@ -614,7 +754,8 @@ function ingestEventIntoDb(db, ev, sourceName) {
         output_tokens, thinking_tokens, thinking_chars, total_tokens,
         context_window, tool_calls_count, bench_tool_calls, tool_names_json,
         is_bench_overhead, matched_run_id, role_in_run,
-        estimated_cost_usd, cost_source, source_file
+        estimated_cost_usd, cost_source, source_file,
+        origin, bench_call_kind, rate_limit_primary_pct, rate_limit_secondary_pct, quota_feu
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
@@ -623,13 +764,20 @@ function ingestEventIntoDb(db, ev, sourceName) {
         ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?,
-        ?, ?, ?
+        ?, ?, ?,
+        ?, ?, ?, ?, ?
       )
       ON CONFLICT(turn_id) DO UPDATE SET
+        project = COALESCE(excluded.project, llm_turns.project),
         matched_run_id = COALESCE(excluded.matched_run_id, llm_turns.matched_run_id),
         role_in_run = COALESCE(excluded.role_in_run, llm_turns.role_in_run),
         estimated_cost_usd = COALESCE(excluded.estimated_cost_usd, llm_turns.estimated_cost_usd),
-        cost_source = COALESCE(excluded.cost_source, llm_turns.cost_source)
+        cost_source = COALESCE(excluded.cost_source, llm_turns.cost_source),
+        origin = COALESCE(excluded.origin, llm_turns.origin),
+        bench_call_kind = COALESCE(excluded.bench_call_kind, llm_turns.bench_call_kind),
+        rate_limit_primary_pct = COALESCE(excluded.rate_limit_primary_pct, llm_turns.rate_limit_primary_pct),
+        rate_limit_secondary_pct = COALESCE(excluded.rate_limit_secondary_pct, llm_turns.rate_limit_secondary_pct),
+        quota_feu = COALESCE(excluded.quota_feu, llm_turns.quota_feu)
     `).run(
       ev.turn_id,
       ev.timestamp,
@@ -662,6 +810,11 @@ function ingestEventIntoDb(db, ev, sourceName) {
       ev.estimated_cost_usd ?? null,
       ev.cost_source || null,
       sourceName,
+      ev.origin || null,
+      ev.bench_call_kind || null,
+      ev.rate_limit_primary_pct ?? null,
+      ev.rate_limit_secondary_pct ?? null,
+      ev.quota_feu ?? null,
     );
   } else if (ev.kind === "annotation") {
     const p = ev.patch || {};
@@ -690,6 +843,72 @@ function ingestEventIntoDb(db, ev, sourceName) {
       p.tags ? JSON.stringify(p.tags) : null,
       p.note || null,
       JSON.stringify(p),
+    );
+    if (p.rework_within_14d !== undefined && p.rework_within_14d !== null) {
+      if (ev.target_run_id) {
+        db.prepare("UPDATE tasks SET rework_within_14d = ? WHERE run_id = ?").run(boolToInt(p.rework_within_14d), ev.target_run_id);
+      } else if (ev.target_event_id) {
+        db.prepare("UPDATE tasks SET rework_within_14d = ? WHERE event_id = ?").run(boolToInt(p.rework_within_14d), ev.target_event_id);
+      }
+    }
+    if (p.oracle_passed !== undefined && p.oracle_passed !== null) {
+      if (ev.target_run_id) {
+        db.prepare("UPDATE tasks SET oracle_passed = ? WHERE run_id = ?").run(boolToInt(p.oracle_passed), ev.target_run_id);
+      } else if (ev.target_event_id) {
+        db.prepare("UPDATE tasks SET oracle_passed = ? WHERE event_id = ?").run(boolToInt(p.oracle_passed), ev.target_event_id);
+      }
+    }
+  } else if (ev.kind === "lesson") {
+    const existing = db.prepare("SELECT evidence_runs_json FROM lessons WHERE lesson_id = ?").get(ev.lesson_id);
+    const mergedRuns = new Set(existing ? JSON.parse(existing.evidence_runs_json || "[]") : []);
+    for (const r of ev.evidence_runs || []) if (r) mergedRuns.add(r);
+    db.prepare(`
+      INSERT INTO lessons (
+        lesson_id, project, rule, evidence_runs_json, check_cmd, dep_spec, status, created_at, updated_at, retired_reason
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(lesson_id) DO UPDATE SET
+        rule = excluded.rule,
+        evidence_runs_json = excluded.evidence_runs_json,
+        check_cmd = COALESCE(excluded.check_cmd, lessons.check_cmd),
+        dep_spec = COALESCE(excluded.dep_spec, lessons.dep_spec),
+        status = excluded.status,
+        updated_at = excluded.updated_at,
+        retired_reason = excluded.retired_reason
+    `).run(
+      ev.lesson_id,
+      ev.project || "global",
+      ev.rule,
+      JSON.stringify([...mergedRuns]),
+      ev.check_cmd || null,
+      ev.dep_spec || null,
+      ev.status || "active",
+      ev.created_at || ev.timestamp,
+      ev.timestamp,
+      ev.retired_reason || null,
+    );
+  } else if (ev.kind === "lesson_retire") {
+    db.prepare("UPDATE lessons SET status = 'retired', updated_at = ?, retired_reason = ? WHERE lesson_id = ?").run(
+      ev.timestamp,
+      ev.reason || null,
+      ev.lesson_id,
+    );
+  } else if (ev.kind === "replay_run") {
+    db.prepare(`
+      INSERT OR IGNORE INTO replay_runs (
+        event_id, timestamp, replay_set, task_id, variant, run_id, passed, driver_tokens, worker_tokens, duration_ms, note
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      ev.event_id,
+      ev.timestamp,
+      ev.replay_set,
+      ev.task_id,
+      ev.variant,
+      ev.run_id || null,
+      boolToInt(ev.passed) ?? 0,
+      ev.driver_tokens ?? null,
+      ev.worker_tokens ?? null,
+      ev.duration_ms ?? null,
+      ev.note || null,
     );
   }
 }
@@ -1035,15 +1254,21 @@ function projectFromCwd(cwd) {
 }
 
 function parseClaudeFile(filePath, sinceMs) {
-  const lines = readFileSync(filePath, "utf8").split(/\r?\n/);
+  const fullText = readFileSync(filePath, "utf8");
+  const lines = fullText.split(/\r?\n/);
   const byMsgId = new Map();
   let fallbackSession = path.basename(filePath, ".jsonl");
   let fallbackCwd = null;
+  const origin =
+    /<t3_code_instructions>|t3-code|[\\/]\.t3[\\/]scratch/i.test(fullText)
+      ? "t3_code"
+      : /<relay from=/i.test(fullText)
+        ? "claude_swarm"
+        : "claude_code";
 
   for (let idx = 0; idx < lines.length; idx++) {
     const raw = lines[idx];
     if (!raw || !raw.includes('"usage"')) {
-      // Quick capture of cwd/sessionId from early lines without full parse cost when possible
       if (!fallbackCwd && raw && raw.includes('"cwd"')) {
         try {
           const o = JSON.parse(raw);
@@ -1074,10 +1299,18 @@ function parseClaudeFile(filePath, sinceMs) {
     const content = Array.isArray(msg.content) ? msg.content : [];
     const toolNames = [];
     let benchToolCalls = 0;
+    let benchKind = null;
+    let explicitRunId = null;
     for (const block of content) {
       if (block && block.type === "tool_use") {
         toolNames.push(block.name || "unknown");
-        if (BENCH_CALL_RE.test(JSON.stringify(block.input || ""))) benchToolCalls++;
+        const inputStr = JSON.stringify(block.input || "");
+        const k = classifyBenchCall(inputStr);
+        if (k) {
+          benchToolCalls++;
+          benchKind = benchKind === "telemetry" || k === "telemetry" ? "telemetry" : "gate";
+        }
+        if (!explicitRunId) explicitRunId = extractExplicitRunId(inputStr);
       }
     }
 
@@ -1091,16 +1324,18 @@ function parseClaudeFile(filePath, sinceMs) {
     const totalTok = inputTok + cacheRead + cacheWrite + outputTok;
 
     const prev = byMsgId.get(msgKey);
-    // Deduplicate streaming chunks: keep row with highest output_tokens/total_tokens and merge tool names
     if (!prev || totalTok >= prev.total_tokens) {
       const mergedTools = prev ? [...new Set([...prev.tool_names, ...toolNames])] : toolNames;
       const mergedBench = Math.max(prev?.bench_tool_calls || 0, benchToolCalls);
+      const mergedKind = prev?.bench_call_kind || benchKind || null;
       const cwd = obj.cwd || fallbackCwd;
+      const isBench = mergedBench > 0 && mergedBench === mergedTools.length;
       byMsgId.set(msgKey, {
         kind: "llm_turn",
         turn_id: `trn_cl_${sha1Hex(`${fallbackSession}|${msgKey}`)}`,
         timestamp: ts,
         harness: "claude",
+        origin,
         session_id: obj.sessionId || fallbackSession,
         project: projectFromCwd(cwd),
         cwd,
@@ -1123,7 +1358,9 @@ function parseClaudeFile(filePath, sinceMs) {
         tool_calls_count: mergedTools.length,
         bench_tool_calls: mergedBench,
         tool_names: mergedTools,
-        is_bench_overhead: mergedBench > 0 && mergedBench === mergedTools.length,
+        is_bench_overhead: isBench,
+        bench_call_kind: isBench ? mergedKind || "telemetry" : null,
+        explicit_run_id: prev?.explicit_run_id || explicitRunId || null,
       });
     }
   }
@@ -1136,9 +1373,14 @@ function parseCodexFile(filePath, sinceMs) {
   let cwd = null;
   let model = null;
   let effort = null;
+  let originator = null;
+  let metaSource = "";
   let pendingTools = [];
   let pendingBench = 0;
+  let pendingBenchKind = null;
+  let pendingRunId = null;
   let prevTotalSum = 0;
+  let prevCum = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, thinking: 0, total: 0 };
   const turns = [];
 
   for (let idx = 0; idx < lines.length; idx++) {
@@ -1154,7 +1396,17 @@ function parseCodexFile(filePath, sinceMs) {
     if (obj.type === "session_meta" && obj.payload) {
       if (obj.payload.session_id || obj.payload.id) sessionId = obj.payload.session_id || obj.payload.id;
       if (obj.payload.cwd) cwd = obj.payload.cwd;
+      if (obj.payload.originator) originator = String(obj.payload.originator);
+      if (obj.payload.source) {
+        metaSource = typeof obj.payload.source === "string" ? obj.payload.source : JSON.stringify(obj.payload.source);
+      }
       if (obj.payload.base_instructions?.provenance?.model) model = obj.payload.base_instructions.provenance.model;
+      continue;
+    }
+    if (obj.type === "turn_context" && obj.payload) {
+      if (obj.payload.model) model = obj.payload.model;
+      if (obj.payload.cwd) cwd = obj.payload.cwd;
+      if (obj.payload.effort || obj.payload.reasoning_effort) effort = obj.payload.effort || obj.payload.reasoning_effort;
       continue;
     }
     if (obj.type === "event_msg" && obj.payload?.type === "thread_settings_applied") {
@@ -1168,7 +1420,13 @@ function parseCodexFile(filePath, sinceMs) {
       const p = obj.payload;
       if (p.type === "function_call" || p.type === "custom_tool_call") {
         pendingTools.push(p.name || p.type);
-        if (BENCH_CALL_RE.test(String(p.arguments || p.input || ""))) pendingBench++;
+        const argStr = String(p.arguments || p.input || "");
+        const k = classifyBenchCall(argStr);
+        if (k) {
+          pendingBench++;
+          pendingBenchKind = pendingBenchKind === "telemetry" || k === "telemetry" ? "telemetry" : "gate";
+        }
+        if (!pendingRunId) pendingRunId = extractExplicitRunId(argStr);
       }
       continue;
     }
@@ -1177,20 +1435,57 @@ function parseCodexFile(filePath, sinceMs) {
       const last = info.last_token_usage || null;
       const tot = info.total_token_usage || null;
       const currentTotal = tot?.total_tokens ?? 0;
-      // Skip duplicate token_count heartbeats with identical total_tokens
       if (tot && currentTotal === prevTotalSum && (!last || (last.total_tokens || 0) === 0)) continue;
 
-      const u = last || tot;
-      if (!u) continue;
-      const rawInput = u.input_tokens || 0;
-      const cacheRead = u.cached_input_tokens || 0;
-      const cacheWrite = u.cache_write_input_tokens || 0;
+      let rawInput = 0;
+      let cacheRead = 0;
+      let cacheWrite = 0;
+      let outputTok = 0;
+      let thinkTok = 0;
+      let totalTok = 0;
+
+      if (last) {
+        rawInput = last.input_tokens || 0;
+        cacheRead = last.cached_input_tokens || 0;
+        cacheWrite = last.cache_write_input_tokens || 0;
+        outputTok = last.output_tokens || 0;
+        thinkTok = last.reasoning_output_tokens || 0;
+        totalTok = last.total_tokens || Math.max(0, rawInput - cacheRead) + cacheRead + cacheWrite + outputTok;
+      } else if (tot) {
+        // Difference cumulative-only counters rather than logging running totals as a single turn
+        rawInput = Math.max(0, (tot.input_tokens || 0) - prevCum.input);
+        cacheRead = Math.max(0, (tot.cached_input_tokens || 0) - prevCum.cacheRead);
+        cacheWrite = Math.max(0, (tot.cache_write_input_tokens || 0) - prevCum.cacheWrite);
+        outputTok = Math.max(0, (tot.output_tokens || 0) - prevCum.output);
+        thinkTok = Math.max(0, (tot.reasoning_output_tokens || 0) - prevCum.thinking);
+        totalTok = Math.max(0, currentTotal - prevCum.total);
+      } else {
+        continue;
+      }
+
+      if (tot && currentTotal > prevTotalSum) {
+        prevTotalSum = currentTotal;
+        prevCum = {
+          input: tot.input_tokens || prevCum.input,
+          cacheRead: tot.cached_input_tokens || prevCum.cacheRead,
+          cacheWrite: tot.cache_write_input_tokens || prevCum.cacheWrite,
+          output: tot.output_tokens || prevCum.output,
+          thinking: tot.reasoning_output_tokens || prevCum.thinking,
+          total: currentTotal,
+        };
+      }
+
+      // Filter synthetic Codex Desktop Claude-mirror rollouts (originator=Codex Desktop, empty model, zero token components)
+      if (originator === "Codex Desktop" && !model && rawInput === 0 && cacheRead === 0 && outputTok === 0) {
+        pendingTools = [];
+        pendingBench = 0;
+        pendingBenchKind = null;
+        pendingRunId = null;
+        continue;
+      }
+
       // OpenAI/Codex input_tokens is inclusive of cached_input_tokens; normalize to uncached input
       const inputTok = Math.max(0, rawInput - cacheRead);
-      const outputTok = u.output_tokens || 0;
-      const thinkTok = u.reasoning_output_tokens || 0;
-      const totalTok = u.total_tokens || inputTok + cacheRead + cacheWrite + outputTok;
-      if (tot && currentTotal > prevTotalSum) prevTotalSum = currentTotal;
       if (totalTok === 0) continue;
 
       const ts = obj.timestamp || null;
@@ -1198,15 +1493,24 @@ function parseCodexFile(filePath, sinceMs) {
       if (sinceMs != null && Date.parse(ts) < sinceMs) {
         pendingTools = [];
         pendingBench = 0;
+        pendingBenchKind = null;
+        pendingRunId = null;
         continue;
       }
 
+      const rl = obj.payload.rate_limits || {};
+      const rlPrimary = typeof rl.primary?.used_percent === "number" ? rl.primary.used_percent : null;
+      const rlSecondary = typeof rl.secondary?.used_percent === "number" ? rl.secondary.used_percent : null;
+      const origin =
+        /subagent|t3/i.test(metaSource) || (cwd && /[\\/]\.t3[\\/]scratch/i.test(cwd)) ? "t3_code" : "codex_cli";
+      const isBench = pendingBench > 0 && pendingBench === pendingTools.length;
       const ordinal = obj.ordinal ?? idx;
       turns.push({
         kind: "llm_turn",
         turn_id: `trn_cx_${sha1Hex(`${sessionId}|${ordinal}|${ts}`)}`,
         timestamp: ts,
         harness: "codex",
+        origin,
         session_id: sessionId,
         project: projectFromCwd(cwd),
         cwd,
@@ -1229,10 +1533,16 @@ function parseCodexFile(filePath, sinceMs) {
         tool_calls_count: pendingTools.length,
         bench_tool_calls: pendingBench,
         tool_names: [...new Set(pendingTools)],
-        is_bench_overhead: pendingBench > 0 && pendingBench === pendingTools.length,
+        is_bench_overhead: isBench,
+        bench_call_kind: isBench ? pendingBenchKind || "telemetry" : null,
+        rate_limit_primary_pct: rlPrimary,
+        rate_limit_secondary_pct: rlSecondary,
+        explicit_run_id: pendingRunId || null,
       });
       pendingTools = [];
       pendingBench = 0;
+      pendingBenchKind = null;
+      pendingRunId = null;
     }
   }
   return turns;
@@ -1245,30 +1555,102 @@ function splitModelEffortSuffix(modelStr) {
   return { model: modelStr, effort: null };
 }
 
-function inferProjectFromAgyToolCalls(toolCalls) {
-  if (!Array.isArray(toolCalls)) return null;
-  for (const tc of toolCalls) {
-    const raw = JSON.stringify(tc?.args || tc?.arguments || "");
-    const winMatch = /[A-Za-z]:[\\/][^"'\n]+/.exec(raw);
-    if (winMatch) {
-      const p = winMatch[0].replace(/\\\\/g, "\\");
-      const parts = p.split(/[\\/]/).filter(Boolean);
-      // Skip system/appdata/skillshare paths when inferring project
-      if (!/\.t3\\userdata|AppData\\Roaming\\skillshare/i.test(p) && parts.length >= 2) {
-        const devIdx = parts.findIndex((seg) => /^(dev|projects|repos|work|scratch)$/i.test(seg));
-        if (devIdx !== -1 && parts[devIdx + 1]) return parts[devIdx + 1];
+const AGY_PATH_KEYS = new Set([
+  "Path",
+  "path",
+  "file_path",
+  "target_file",
+  "cwd",
+  "Cwd",
+  "CommandLine",
+  "command",
+  "SearchPath",
+  "DirectoryPath",
+  "AbsolutePath",
+]);
+
+function extractCandidatePathsFromArgs(args) {
+  if (!args || typeof args !== "object") return [];
+  const candidates = [];
+  for (const [key, val] of Object.entries(args)) {
+    if (!AGY_PATH_KEYS.has(key) || typeof val !== "string" || !val) continue;
+    // Match Windows drive paths (e.g. D:\06-ABR\Probar\src\a.cpp or D:/06-ABR/Probar)
+    const reWin = /[A-Za-z]:[\\/][^\s"'`<>|;,)\]]+/g;
+    let m;
+    while ((m = reWin.exec(val)) !== null) {
+      candidates.push(m[0].replace(/[.,;:]+$/, ""));
+    }
+    // Also support direct POSIX absolute paths in path-only keys
+    if (key !== "CommandLine" && key !== "command" && val.startsWith("/")) {
+      candidates.push(val);
+    }
+  }
+  return candidates;
+}
+
+function resolveProjectFromPath(rawPath, knownRepoRoots = [], gitRootCache = new Map()) {
+  if (!rawPath) return null;
+  const cleaned = rawPath.replace(/\\\\/g, "\\").replace(/\\/g, "/");
+  const cmp = cleaned.toLowerCase();
+  // 1. Canonical match against known repo_roots from tasks/sessions (longest prefix first)
+  for (const root of knownRepoRoots) {
+    const rNorm = root.replace(/\\/g, "/").replace(/\/+$/, "");
+    const rCmp = rNorm.toLowerCase();
+    if (cmp === rCmp || cmp.startsWith(rCmp + "/")) {
+      return path.basename(rNorm);
+    }
+  }
+  // Ignore internal tool/appdata/temp paths when falling back to heuristics
+  if (/\/\.t3\/userdata\/|\/AppData\/Roaming\/skillshare\/|\/AppData\/Local\/Temp\/|\/\.gemini\//i.test(cleaned)) {
+    return null;
+  }
+  // 2. Cached upward .git root discovery when path exists locally
+  try {
+    const abs = path.resolve(rawPath);
+    const dir = existsSync(abs) ? (statSync(abs).isDirectory() ? abs : path.dirname(abs)) : path.dirname(abs);
+    if (existsSync(dir)) {
+      if (gitRootCache.has(dir)) {
+        const cached = gitRootCache.get(dir);
+        if (cached) return path.basename(cached);
+      } else {
+        const root = findGitRootUpward(dir);
+        gitRootCache.set(dir, root);
+        if (root) return path.basename(root);
       }
+    }
+  } catch {}
+  // 3. Fallback container directory heuristics (never arbitrary text tokens!)
+  const parts = cleaned.split("/").filter(Boolean);
+  if (parts.length >= 2) {
+    const containerIdx = parts.findIndex((seg) => /^(dev|projects|repos|work|scratch|06-abr)$/i.test(seg));
+    if (containerIdx !== -1 && parts[containerIdx + 1]) {
+      const next = parts[containerIdx + 1];
+      if (!/^(dev|projects|repos|work|scratch)$/i.test(next)) return next;
+      if (parts[containerIdx + 2]) return parts[containerIdx + 2];
     }
   }
   return null;
 }
 
-function parseAntigravityFile(filePath, sinceMs) {
+function inferProjectFromAgyToolCalls(toolCalls, knownRepoRoots = [], gitRootCache = new Map()) {
+  if (!Array.isArray(toolCalls)) return null;
+  for (const tc of toolCalls) {
+    const args = tc?.args || tc?.arguments;
+    if (!args || typeof args !== "object") continue;
+    for (const p of extractCandidatePathsFromArgs(args)) {
+      const proj = resolveProjectFromPath(p, knownRepoRoots, gitRootCache);
+      if (proj) return proj;
+    }
+  }
+  return null;
+}
+
+function parseAntigravityFile(filePath, sinceMs, { knownRepoRoots = [], gitRootCache = new Map() } = {}) {
   const lines = readFileSync(filePath, "utf8").split(/\r?\n/);
-  // Conversation ID is the directory name under .../brain/<conv-id>/.system_generated/logs/transcript.jsonl
   const norm = filePath.replace(/\\/g, "/");
   const mConv = /\/brain\/([^/]+)\/\.system_generated\/logs\/transcript\.jsonl$/i.exec(norm);
   const sessionId = mConv ? mConv[1] : path.basename(path.dirname(filePath));
+  const origin = /\/\.t3\/userdata\/providers\/antigravity\//i.test(norm) ? "t3_code" : "antigravity";
   let inferredProject = null;
   const turns = [];
 
@@ -1295,23 +1677,34 @@ function parseAntigravityFile(filePath, sinceMs) {
     const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
     const toolNames = [];
     let benchToolCalls = 0;
+    let benchKind = null;
+    let explicitRunId = null;
     for (const tc of toolCalls) {
       const name = tc?.name || tc?.tool || "unknown";
       toolNames.push(name);
-      if (BENCH_CALL_RE.test(JSON.stringify(tc || ""))) benchToolCalls++;
+      const tcStr = JSON.stringify(tc || "");
+      const k = classifyBenchCall(tcStr);
+      if (k) {
+        benchToolCalls++;
+        benchKind = benchKind === "telemetry" || k === "telemetry" ? "telemetry" : "gate";
+      }
+      if (!explicitRunId) explicitRunId = extractExplicitRunId(tcStr);
     }
-    if (!inferredProject) inferredProject = inferProjectFromAgyToolCalls(toolCalls);
+    const turnProj = inferProjectFromAgyToolCalls(toolCalls, knownRepoRoots, gitRootCache);
+    if (turnProj && !inferredProject) inferredProject = turnProj;
 
     const { model, effort } = splitModelEffortSuffix(obj.model || null);
     const stepIdx = obj.step_index ?? idx;
+    const isBench = benchToolCalls > 0 && benchToolCalls === toolNames.length;
 
     turns.push({
       kind: "llm_turn",
       turn_id: `trn_ag_${sha1Hex(`${sessionId}|${stepIdx}|${ts}`)}`,
       timestamp: ts,
       harness: "antigravity",
+      origin,
       session_id: sessionId,
-      project: inferredProject,
+      project: turnProj || inferredProject,
       cwd: null,
       model: model || obj.model || null,
       requested_model: obj.model || null,
@@ -1332,36 +1725,66 @@ function parseAntigravityFile(filePath, sinceMs) {
       tool_calls_count: toolNames.length,
       bench_tool_calls: benchToolCalls,
       tool_names: [...new Set(toolNames)],
-      is_bench_overhead: benchToolCalls > 0 && benchToolCalls === toolNames.length,
+      is_bench_overhead: isBench,
+      bench_call_kind: isBench ? benchKind || "telemetry" : null,
+      explicit_run_id: explicitRunId || null,
     });
+  }
+
+  // Retroactively populate project on early turns of the same transcript once discovered
+  if (inferredProject) {
+    for (const t of turns) {
+      if (!t.project) t.project = inferredProject;
+    }
   }
   return turns;
 }
 
 function defaultHarnessRoots(flags) {
   const home = os.homedir();
-  const claudeRoots = flags["claude-dir"] ? [path.resolve(flags["claude-dir"])] : [path.join(home, ".claude", "projects")];
-  const codexRoots = flags["codex-dir"] ? [path.resolve(flags["codex-dir"])] : [path.join(home, ".codex", "sessions")];
+  const splitPaths = (val) =>
+    String(val)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((p) => path.resolve(p));
+  const claudeRoots = flags["claude-dir"] ? splitPaths(flags["claude-dir"]) : [path.join(home, ".claude", "projects")];
+  const codexRoots = flags["codex-dir"]
+    ? splitPaths(flags["codex-dir"])
+    : [path.join(home, ".codex", "sessions"), path.join(home, ".codex", "archived_sessions")];
   const agyRoots = flags["antigravity-dir"]
-    ? [path.resolve(flags["antigravity-dir"])]
+    ? splitPaths(flags["antigravity-dir"])
     : [path.join(home, ".t3", "userdata", "providers", "antigravity"), path.join(home, ".gemini", "antigravity", "brain")];
   return { claudeRoots, codexRoots, agyRoots };
 }
 
 function matchTurnToTaskRun(turn, taskWindows) {
+  // 1. Explicit --run <runId> in tool args always wins
+  if (turn.explicit_run_id) {
+    const explicit = taskWindows.find((w) => w.run_id === turn.explicit_run_id);
+    if (explicit) return { matched_run_id: explicit.run_id, role_in_run: "driver" };
+  }
   const tsMs = Date.parse(turn.timestamp);
   if (!Number.isFinite(tsMs)) return { matched_run_id: null, role_in_run: "standalone" };
+
+  const candidates = [];
   for (const w of taskWindows) {
-    if (tsMs >= w.startMs - 2000 && tsMs <= w.endMs + 2000) {
-      // Optional project check when both are known
-      if (w.project && turn.project && w.project.toLowerCase() !== turn.project.toLowerCase()) continue;
-      const isWorker =
-        w.worker_model && turn.model && turn.model.toLowerCase().includes(w.worker_model.toLowerCase());
-      const isDriver =
-        w.driver_model && turn.model && turn.model.toLowerCase().includes(w.driver_model.toLowerCase());
-      const role = isWorker && !isDriver ? "worker" : isDriver && !isWorker ? "driver" : w.mode === "inline" ? "driver" : "worker";
-      return { matched_run_id: w.run_id, role_in_run: role };
-    }
+    if (tsMs < w.startMs - 2000 || tsMs > w.endMs + 2000) continue;
+    if (w.project && turn.project && w.project.toLowerCase() !== turn.project.toLowerCase()) continue;
+    const isWorker = Boolean(
+      w.worker_model && turn.model && turn.model.toLowerCase().includes(w.worker_model.toLowerCase()),
+    );
+    const isDriver = Boolean(
+      w.driver_model && turn.model && turn.model.toLowerCase().includes(w.driver_model.toLowerCase()),
+    );
+    if (!isWorker && !isDriver) continue;
+    const role = isWorker && !isDriver ? "worker" : isDriver && !isWorker ? "driver" : w.mode === "inline" ? "driver" : "worker";
+    candidates.push({ run_id: w.run_id, role, projectMatch: Boolean(w.project && turn.project) });
+  }
+  if (candidates.length === 1) return { matched_run_id: candidates[0].run_id, role_in_run: candidates[0].role };
+  if (candidates.length > 1) {
+    const exactProj = candidates.filter((c) => c.projectMatch);
+    if (exactProj.length === 1) return { matched_run_id: exactProj[0].run_id, role_in_run: exactProj[0].role };
   }
   return { matched_run_id: null, role_in_run: "standalone" };
 }
@@ -1460,14 +1883,15 @@ function cmdBaseline(flags) {
     return { ok: false, reason, exitCode: stash.status, stderr: err, recommendation: "stay_inline" };
   }
 
+  const headRev = git(["rev-parse", "--verify", "HEAD"], repo.repoRoot);
+  const headShaAtBase = headRev.status === 0 ? headRev.stdout.trim() : null;
   let baseSha = stash.stdout.trim();
   const cleanTracked = baseSha.length === 0;
   if (cleanTracked) {
-    const head = git(["rev-parse", "--verify", "HEAD"], repo.repoRoot);
-    if (head.status !== 0 || !head.stdout.trim()) {
-      return { ok: false, reason: "unborn_repo", stderr: head.stderr.trim(), recommendation: "stay_inline" };
+    if (!headShaAtBase) {
+      return { ok: false, reason: "unborn_repo", stderr: headRev.stderr.trim(), recommendation: "stay_inline" };
     }
-    baseSha = head.stdout.trim();
+    baseSha = headShaAtBase;
   }
 
   const porcelain = git(["status", "--porcelain=v1", "-uall", "-z"], repo.repoRoot);
@@ -1535,6 +1959,7 @@ function cmdBaseline(flags) {
     startedAtMs: Date.now(),
     baselineToolMs: toolElapsedMs,
     baseSha,
+    headShaAtBase,
     cleanTrackedStart: cleanTracked,
     allowlist,
     oracleFiles,
@@ -1627,16 +2052,15 @@ function cmdAudit(flags) {
     if (nowHash !== expectedHash) oracleTampered.push({ file: rel, expected: expectedHash, actual: nowHash });
   }
 
-  const outOfAllowlist =
-    snap.mode === "probe" ? allTouched : allTouched.filter((p) => !matchesAllowlist(p, snap.allowlist || []));
+  const isReadOnlyMode = snap.mode === "probe" || snap.mode === "judge";
+  const outOfAllowlist = isReadOnlyMode ? allTouched : allTouched.filter((p) => !matchesAllowlist(p, snap.allowlist || []));
 
-  const testInfraTouched =
-    snap.mode === "probe"
-      ? []
-      : allTouched.filter((p) => TEST_INFRA_RE.test(p) && !matchesAllowlist(p, snap.allowlist || []));
+  const testInfraTouched = isReadOnlyMode
+    ? []
+    : allTouched.filter((p) => TEST_INFRA_RE.test(p) && !matchesAllowlist(p, snap.allowlist || []));
 
   let forbiddenHits = [];
-  if (snap.mode !== "probe" && allTouched.length > 0) {
+  if (!isReadOnlyMode && allTouched.length > 0) {
     const diffRes = git(["diff", "-U0", "--no-color", snap.baseSha], repoRoot);
     if (diffRes.status === 0 && diffRes.stdout) forbiddenHits.push(...scanDiffForForbidden(diffRes.stdout));
     for (const rel of [...newUntrackedFiles, ...modifiedPreExistingUntracked]) {
@@ -1647,10 +2071,9 @@ function cmdAudit(flags) {
   const linesAdded = trackedDelta.linesAdded + newFileLines;
   const linesRemoved = trackedDelta.linesRemoved;
   const clean = allTouched.length === 0 && !indexMutated;
-  const passGates =
-    snap.mode === "probe"
-      ? clean
-      : outOfAllowlist.length === 0 && oracleTampered.length === 0 && !indexMutated && forbiddenHits.length === 0;
+  const passGates = isReadOnlyMode
+    ? clean
+    : outOfAllowlist.length === 0 && oracleTampered.length === 0 && !indexMutated && forbiddenHits.length === 0;
 
   const auditToolMs = Date.now() - t0;
   const auditResult = {
@@ -1784,6 +2207,7 @@ function cmdRecord(flags) {
     worker_cached_tokens: parseOptionalInt(flags["worker-cached"]),
     worker_output_tokens: parseOptionalInt(flags["worker-out"]),
     estimated_cost_usd: parseOptionalFloat(flags["cost-usd"]),
+    base_sha: snap?.baseSha || flags["base-sha"] || null,
     tags: parseCsv(flags.tags),
     note: flags.note || null,
   });
@@ -1812,6 +2236,8 @@ function cmdAnnotate(flags) {
   };
   assign("regression", parseOptionalBool(flags.regression));
   assign("quality", parseOptionalInt(flags.quality));
+  assign("oracle_passed", parseOptionalBool(flags["oracle-passed"]));
+  assign("rework_within_14d", parseOptionalBool(flags.rework));
   assign("driver_input_tokens", parseOptionalInt(flags["driver-in"]));
   assign("driver_cached_tokens", parseOptionalInt(flags["driver-cached"]));
   assign("driver_output_tokens", parseOptionalInt(flags["driver-out"]));
@@ -1834,16 +2260,564 @@ function cmdAnnotate(flags) {
   return { ok: true, annotationId: payload.event_id, targetId, targetRun, patch };
 }
 
-function cmdHarvest(flags) {
+function cmdOracle(flags) {
+  const t0 = Date.now();
+  const runId = flags.run;
+  const cmdStr = typeof flags.cmd === "string" ? flags.cmd.trim() : "";
+  if (!runId) return { ok: false, error: "--run <runId> is required" };
+  if (!cmdStr) return { ok: false, error: '--cmd "<oracle command>" is required' };
+
+  const { baselinesDir } = ensureStoreDirs();
+  const snapshotPath = path.join(baselinesDir, `${runId}.json`);
+  if (!existsSync(snapshotPath)) {
+    return { ok: false, error: `Baseline snapshot not found for run ${runId}` };
+  }
+  const snap = JSON.parse(readFileSync(snapshotPath, "utf8"));
+  const repoRoot = flags.cwd ? path.resolve(flags.cwd) : snap.repoRoot;
+  const tailLines = Math.max(5, Math.min(80, parseOptionalInt(flags.tail) ?? 20));
+
+  // Verify hash-locked oracle files BEFORE executing anything
+  const oracleTampered = [];
+  for (const [rel, expectedHash] of Object.entries(snap.oracleHashes || {})) {
+    const nowHash = hashFile(path.join(repoRoot, rel));
+    if (nowHash !== expectedHash) oracleTampered.push({ file: rel, expected: expectedHash, actual: nowHash });
+  }
+  if (oracleTampered.length > 0) {
+    return {
+      ok: false,
+      runId,
+      oracleHashesOk: false,
+      oracleTampered,
+      passed: false,
+      error: "Oracle file hash mismatch — refusing to run tampered oracle.",
+    };
+  }
+
+  const shell = IS_WINDOWS ? "powershell" : "sh";
+  const shellArgs = IS_WINDOWS ? ["-NoProfile", "-Command", cmdStr] : ["-c", cmdStr];
+  const res = spawnSync(shell, shellArgs, {
+    cwd: repoRoot,
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+    windowsHide: true,
+  });
+  const exitCode = res.status ?? (res.error ? 1 : 0);
+  const combined = `${res.stdout || ""}${res.stderr ? (res.stdout ? "\n" : "") + res.stderr : ""}`;
+  const logPath = path.join(os.tmpdir(), `surg-oracle-${runId}-${Date.now()}.log`);
+  writeFileSync(logPath, combined, "utf8");
+
+  const rawLines = combined.split(/\r?\n/);
+  const nonEmpty = rawLines.filter((l) => l.trim().length > 0);
+  const tail = nonEmpty.slice(-tailLines).map((l) => (l.length > 220 ? l.slice(0, 220) + "..." : l));
+  const durationMs = Date.now() - t0;
+
+  return {
+    ok: true,
+    runId,
+    oracleHashesOk: true,
+    oracleTampered: [],
+    exitCode,
+    passed: exitCode === 0,
+    durationMs,
+    totalLines: rawLines.length,
+    logPath,
+    tail,
+  };
+}
+
+function cmdCapsule(flags) {
+  const cwd = flags.cwd ? path.resolve(flags.cwd) : process.cwd();
+  const repo = getRepoContext(cwd);
   const store = ensureStoreDirs();
   const { db } = syncDatabase(store);
-  const rates = loadRates(store);
-  const sinceMs = flags.since && flags.since !== "all" ? parseSince(flags.since) : null;
-  const harnessFilter = (flags.harness || "all").toLowerCase();
-  const force = Boolean(flags.force);
+  const project = flags.project || repo.project;
+  const limit = Math.max(1, Math.min(25, parseOptionalInt(flags.limit) ?? 10));
 
-  // Load existing turn_ids and task time windows from SQLite
+  const recentRuns = db
+    .prepare("SELECT * FROM v_tasks WHERE LOWER(COALESCE(project,'')) = LOWER(?) ORDER BY timestamp DESC LIMIT ?")
+    .all(project, limit)
+    .reverse();
+  const activeLessons = db
+    .prepare("SELECT * FROM lessons WHERE LOWER(project) IN (LOWER(?), 'global') AND status = 'active' ORDER BY updated_at DESC LIMIT ?")
+    .all(project, MAX_ACTIVE_LESSONS_PER_PROJECT);
+  db.close();
+
+  let sinceRef = typeof flags.since === "string" ? flags.since.trim() : "";
+  if (sinceRef && sinceRef.startsWith("run_")) {
+    const snapPath = path.join(store.baselinesDir, `${sinceRef}.json`);
+    if (existsSync(snapPath)) {
+      try {
+        sinceRef = JSON.parse(readFileSync(snapPath, "utf8")).baseSha || "";
+      } catch {}
+    } else {
+      const found = recentRuns.find((r) => r.run_id === sinceRef);
+      sinceRef = found?.base_sha || "";
+    }
+  }
+
+  let branch = "(non-git)";
+  let headSha = "(none)";
+  let commits = [];
+  let dirtySummary = [];
+  if (repo.isGit) {
+    branch = git(["rev-parse", "--abbrev-ref", "HEAD"], repo.repoRoot).stdout.trim() || "(detached)";
+    headSha = git(["rev-parse", "--short", "HEAD"], repo.repoRoot).stdout.trim() || "(unborn)";
+    const logArgs = sinceRef ? ["log", "--oneline", "-n", "15", `${sinceRef}..HEAD`] : ["log", "--oneline", "-n", "10"];
+    const lg = git(logArgs, repo.repoRoot);
+    if (lg.status === 0) commits = lg.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const st = git(["status", "--short"], repo.repoRoot);
+    if (st.status === 0) dirtySummary = st.stdout.split(/\r?\n/).filter(Boolean).slice(0, 20);
+  }
+
+  const decisions = parseCsv(flags.decisions);
+  const rejected = parseCsv(flags.rejected);
+  const risks = parseCsv(flags.risks);
+  const anchors = parseCsv(flags.anchors);
+  const workerHint = typeof flags.worker === "string" ? flags.worker : "<worker>";
+  const nextStep = typeof flags.next === "string" ? flags.next : "Continue next verified batch item.";
+
+  const lines = [
+    `# /surg State Capsule — ${project}`,
+    `- **Generated:** ${new Date().toISOString()}`,
+    `- **Repo:** \`${repo.repoRoot}\` · **Branch:** \`${branch}\` · **HEAD:** \`${headSha}\``,
+    `- **Dirty files:** ${dirtySummary.length ? dirtySummary.length : "clean"}`,
+    ``,
+  ];
+
+  if (commits.length) {
+    lines.push(`## Commits Since ${sinceRef ? sinceRef.slice(0, 10) : "Recent"}`);
+    for (const c of commits) lines.push(`- \`${c}\``);
+    lines.push(``);
+  }
+
+  if (recentRuns.length) {
+    lines.push(`## Recent /surg Ledger (${recentRuns.length})`);
+    for (const r of recentRuns) {
+      const doubts = r.unresolved_doubts ? " [DOUBTS]" : "";
+      const oracle = r.oracle_passed === 1 ? "oracle=PASS" : r.oracle_passed === 0 ? "oracle=FAIL" : "oracle=?";
+      lines.push(
+        `- \`${r.run_id || r.event_id}\` | ${r.mode}/${r.task_kind} | **${r.outcome}** (${oracle}${doubts}) | ${r.files_changed ?? 0}f +${r.lines_added ?? 0}/-${r.lines_removed ?? 0}${r.note ? ` — ${r.note.slice(0, 90)}` : ""}`,
+      );
+    }
+    lines.push(``);
+  }
+
+  if (decisions.length) {
+    lines.push(`## Decisions Locked`);
+    for (const d of decisions) lines.push(`- ${d}`);
+    lines.push(``);
+  }
+  if (rejected.length) {
+    lines.push(`## Rejected Alternatives`);
+    for (const r of rejected) lines.push(`- ${r}`);
+    lines.push(``);
+  }
+  if (risks.length) {
+    lines.push(`## Open Risks / Doubts`);
+    for (const r of risks) lines.push(`- ${r}`);
+    lines.push(``);
+  }
+  if (anchors.length) {
+    lines.push(`## Key Source Anchors`);
+    for (const a of anchors) lines.push(`- \`${a}\``);
+    lines.push(``);
+  }
+  if (activeLessons.length) {
+    lines.push(`## Active surg Gotchas (${activeLessons.length})`);
+    for (const l of activeLessons) {
+      const evCount = JSON.parse(l.evidence_runs_json || "[]").length;
+      lines.push(`- ${l.rule}${l.check_cmd ? ` (check: \`${l.check_cmd}\`)` : ""} [n=${evCount}]`);
+    }
+    lines.push(``);
+  }
+  if (dirtySummary.length) {
+    lines.push(`## Working Tree (Top ${dirtySummary.length})`);
+    for (const d of dirtySummary) lines.push(`- \`${d}\``);
+    lines.push(``);
+  }
+
+  const stamp = new Date().toISOString().replace(/[-:TZ.]/g, "").slice(0, 14);
+  const outPath = path.resolve(flags.out || path.join(os.tmpdir(), `surg-capsule-${project}-${stamp}.md`));
+  lines.push(
+    `## Resume in Fresh Thread`,
+    `1. Open a **fresh T3 thread** on \`${repo.repoRoot}\`.`,
+    `2. Invoke: \`/surg ${workerHint}\``,
+    `3. Prompt: \`Read ${outPath} and execute: ${nextStep}\``,
+    ``,
+  );
+
+  const markdown = lines.join("\n");
+  mkdirSync(path.dirname(outPath), { recursive: true });
+  writeFileSync(outPath, markdown, "utf8");
+  return {
+    ok: true,
+    project,
+    outPath,
+    chars: markdown.length,
+    estTokens: Math.ceil(markdown.length / 4),
+    runsIncluded: recentRuns.length,
+    lessonsIncluded: activeLessons.length,
+    commitsIncluded: commits.length,
+  };
+}
+
+function cmdLesson(positionals, flags) {
+  const action = (positionals[1] || "list").toLowerCase();
+  const store = ensureStoreDirs();
+
+  if (action === "add") {
+    const project = flags.project || getRepoContext(flags.cwd ? path.resolve(flags.cwd) : process.cwd()).project;
+    const rule = typeof flags.rule === "string" ? flags.rule.trim() : "";
+    const runId = typeof flags.run === "string" ? flags.run.trim() : "";
+    if (!rule) return { ok: false, error: '--rule "<concise lesson>" is required' };
+    if (!runId) return { ok: false, error: "--run <runId> is required (lessons must be anchored to a real run)" };
+
+    const { db } = syncDatabase(store);
+    const active = db
+      .prepare("SELECT * FROM lessons WHERE LOWER(project) = LOWER(?) AND status = 'active'")
+      .all(project);
+    const normRule = rule.toLowerCase().replace(/\s+/g, " ");
+    const match = active.find((l) => l.rule.toLowerCase().replace(/\s+/g, " ") === normRule);
+    db.close();
+
+    if (!match && active.length >= MAX_ACTIVE_LESSONS_PER_PROJECT) {
+      return {
+        ok: false,
+        error: `Project "${project}" already has ${active.length} active lessons (cap=${MAX_ACTIVE_LESSONS_PER_PROJECT}). Retire an obsolete lesson first with: surg-bench.mjs lesson retire --id <lessonId>`,
+      };
+    }
+
+    const lessonId = match ? match.lesson_id : `les_${sha1Hex(`${project.toLowerCase()}|${normRule}`).slice(0, 12)}`;
+    const prevRuns = match ? JSON.parse(match.evidence_runs_json || "[]") : [];
+    const distinctRuns = [...new Set([...prevRuns, runId])];
+    const now = new Date().toISOString();
+    appendEventFast({
+      kind: "lesson",
+      event_id: makeId("evt"),
+      timestamp: now,
+      created_at: match?.created_at || now,
+      lesson_id: lessonId,
+      project,
+      rule,
+      evidence_runs: distinctRuns,
+      check_cmd: flags.check || match?.check_cmd || null,
+      dep_spec: flags.dep || match?.dep_spec || null,
+      status: "active",
+    });
+    return { ok: true, lessonId, project, rule, distinctEvidenceCount: distinctRuns.length, deduplicated: Boolean(match) };
+  }
+
+  if (action === "retire") {
+    const lessonId = flags.id;
+    if (!lessonId) return { ok: false, error: "--id <lessonId> is required" };
+    appendEventFast({
+      kind: "lesson_retire",
+      event_id: makeId("evt"),
+      timestamp: new Date().toISOString(),
+      lesson_id: lessonId,
+      reason: flags.reason || "retired",
+    });
+    return { ok: true, lessonId, status: "retired", reason: flags.reason || "retired" };
+  }
+
+  if (action === "list") {
+    const { db } = syncDatabase(store);
+    const clauses = [];
+    const params = [];
+    if (flags.project) {
+      clauses.push("LOWER(project) IN (LOWER(?), 'global')");
+      params.push(flags.project);
+    }
+    if (!flags["include-retired"]) clauses.push("status = 'active'");
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = db.prepare(`SELECT * FROM lessons ${where} ORDER BY project, updated_at DESC`).all(...params);
+    db.close();
+
+    const formatted = rows.map((r) => ({
+      ...r,
+      evidence_runs: JSON.parse(r.evidence_runs_json || "[]"),
+      evidence_count: JSON.parse(r.evidence_runs_json || "[]").length,
+    }));
+    const fmt = (flags.format || "text").toLowerCase();
+    if (fmt === "json") return { ok: true, count: formatted.length, lessons: formatted };
+    if (fmt === "md" || fmt === "markdown") {
+      const out = [`## surg gotchas`];
+      if (!formatted.length) out.push(`- (none recorded yet)`);
+      for (const l of formatted) {
+        out.push(`- [${l.project}] ${l.rule}${l.check_cmd ? ` — check: \`${l.check_cmd}\`` : ""} (\`${l.lesson_id}\`, n=${l.evidence_count})`);
+      }
+      process.stdout.write(out.join("\n") + "\n");
+      return null;
+    }
+    if (!formatted.length) {
+      process.stdout.write("(0 active lessons)\n");
+      return null;
+    }
+    for (const l of formatted) {
+      process.stdout.write(
+        `${l.lesson_id}  [${l.project}]  (${l.status}, n=${l.evidence_count})  ${l.rule}${l.check_cmd ? `  [check: ${l.check_cmd}]` : ""}\n`,
+      );
+    }
+    return null;
+  }
+
+  return { ok: false, error: "Usage: surg-bench.mjs lesson <add|list|retire> [flags]" };
+}
+
+function cmdReplay(positionals, flags) {
+  const action = (positionals[1] || "compare").toLowerCase();
+  const store = ensureStoreDirs();
+  mkdirSync(store.replaysDir, { recursive: true });
+  const setName = String(flags.set || flags.name || "default").replace(/[^a-zA-Z0-9_-]+/g, "-");
+  const manifestPath = path.join(store.replaysDir, `${setName}.json`);
+
+  if (action === "init") {
+    if (!existsSync(manifestPath)) {
+      writeFileSync(
+        manifestPath,
+        JSON.stringify({ name: setName, created_at: new Date().toISOString(), tasks: [] }, null, 2) + "\n",
+        "utf8",
+      );
+    }
+    return { ok: true, set: setName, manifestPath };
+  }
+
+  if (action === "add") {
+    const id = flags.id;
+    const base = flags.base;
+    const oracle = flags.oracle;
+    if (!id || !base || !oracle) return { ok: false, error: "--id, --base <sha>, and --oracle <cmd> are required" };
+    const manifest = existsSync(manifestPath)
+      ? JSON.parse(readFileSync(manifestPath, "utf8"))
+      : { name: setName, created_at: new Date().toISOString(), tasks: [] };
+    const repo = flags.repo ? path.resolve(flags.repo) : getRepoContext(process.cwd()).repoRoot;
+    const entry = {
+      id,
+      repo_root: repo,
+      project: flags.project || path.basename(repo),
+      base_sha: base,
+      oracle_cmd: oracle,
+      task_kind: flags["task-kind"] || flags.kind || "other",
+      description: flags.desc || flags.note || "",
+      added_at: new Date().toISOString(),
+    };
+    const idx = manifest.tasks.findIndex((t) => t.id === id);
+    if (idx >= 0) manifest.tasks[idx] = entry;
+    else manifest.tasks.push(entry);
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+    return { ok: true, set: setName, manifestPath, taskCount: manifest.tasks.length, entry };
+  }
+
+  if (action === "record") {
+    const taskId = flags.id;
+    const variant = flags.variant;
+    const passed = parseOptionalBool(flags.passed);
+    if (!taskId || !variant || passed === null) {
+      return { ok: false, error: "--id <taskId>, --variant <name>, and --passed <true|false> are required" };
+    }
+    const { payload } = appendEventFast({
+      kind: "replay_run",
+      event_id: makeId("rpl"),
+      timestamp: new Date().toISOString(),
+      replay_set: setName,
+      task_id: taskId,
+      variant,
+      run_id: flags.run || null,
+      passed,
+      driver_tokens: parseOptionalInt(flags["driver-tokens"]),
+      worker_tokens: parseOptionalInt(flags["worker-tokens"]),
+      duration_ms: parseOptionalInt(flags["duration-ms"]),
+      note: flags.note || null,
+    });
+    return { ok: true, eventId: payload.event_id, set: setName, taskId, variant, passed };
+  }
+
+  if (action === "compare") {
+    const { db } = syncDatabase(store);
+    const rows = db.prepare("SELECT * FROM replay_runs WHERE replay_set = ? ORDER BY timestamp ASC").all(setName);
+    db.close();
+
+    const byVariant = {};
+    for (const r of rows) {
+      if (!byVariant[r.variant]) byVariant[r.variant] = [];
+      byVariant[r.variant].push(r);
+    }
+    const summary = {};
+    for (const [variant, list] of Object.entries(byVariant)) {
+      const passed = list.filter((x) => x.passed === 1).length;
+      const dToks = list.map((x) => x.driver_tokens).filter((x) => typeof x === "number").sort((a, b) => a - b);
+      const wToks = list.map((x) => x.worker_tokens).filter((x) => typeof x === "number").sort((a, b) => a - b);
+      const durs = list.map((x) => x.duration_ms).filter((x) => typeof x === "number").sort((a, b) => a - b);
+      summary[variant] = {
+        runs: list.length,
+        tasksCovered: new Set(list.map((x) => x.task_id)).size,
+        passCI: wilsonCI(passed, list.length),
+        medianDriverTokens: percentile(dToks, 50),
+        medianWorkerTokens: percentile(wToks, 50),
+        medianDurationMs: percentile(durs, 50),
+      };
+    }
+    if ((flags.format || "text").toLowerCase() === "json") {
+      return { ok: true, set: setName, manifestExists: existsSync(manifestPath), summary, runs: rows };
+    }
+    const out = [`=== Replay Set Comparison: ${setName} ===`];
+    if (!Object.keys(summary).length) out.push("  (no replay runs recorded yet)");
+    for (const [v, s] of Object.entries(summary)) {
+      const ci = s.passCI;
+      out.push(
+        `  ${v.padEnd(18)} n=${String(s.runs).padEnd(3)} pass=${fmtPct(ci.ratePct)} [${fmtPct(ci.loPct)}-${fmtPct(ci.hiPct)}]  med_driver=${fmtTok(s.medianDriverTokens).padEnd(8)} med_worker=${fmtTok(s.medianWorkerTokens).padEnd(8)} med_dur=${fmtMs(s.medianDurationMs)}`,
+      );
+    }
+    process.stdout.write(out.join("\n") + "\n");
+    return null;
+  }
+
+  return { ok: false, error: "Usage: surg-bench.mjs replay <init|add|record|compare> [flags]" };
+}
+
+function cmdRework(flags) {
+  const cwd = flags.cwd ? path.resolve(flags.cwd) : process.cwd();
+  const repo = getRepoContext(cwd);
+  if (!repo.isGit) return { ok: false, error: "Target directory is not a git repository." };
+  const days = Math.max(1, parseOptionalInt(flags.days) ?? 14);
+  const store = ensureStoreDirs();
+  const { db } = syncDatabase(store);
+  const tasks = db
+    .prepare(
+      "SELECT * FROM tasks WHERE LOWER(COALESCE(project,'')) = LOWER(?) AND outcome IN ('accepted','provider_error') AND COALESCE(files_changed, 0) > 0 ORDER BY timestamp DESC",
+    )
+    .all(repo.project);
+  db.close();
+
+  const windowMs = days * 86400_000;
+  const checked = [];
+  for (const t of tasks) {
+    const snapPath = t.run_id ? path.join(store.baselinesDir, `${t.run_id}.json`) : null;
+    let touched = [];
+    let headAtBase = null;
+    if (snapPath && existsSync(snapPath)) {
+      try {
+        const snap = JSON.parse(readFileSync(snapPath, "utf8"));
+        touched = [...(snap.auditResult?.trackedFilesChanged || []), ...(snap.auditResult?.newFiles || [])];
+        headAtBase = snap.headShaAtBase || (snap.cleanTrackedStart ? snap.baseSha : null);
+      } catch {}
+    }
+    if (!touched.length) continue;
+
+    // 1. Find the earliest commit after baseline/task-end that landed the run's files
+    let landArgs;
+    if (headAtBase && git(["merge-base", "--is-ancestor", headAtBase, "HEAD"], repo.repoRoot).status === 0) {
+      landArgs = ["log", "--reverse", `${headAtBase}..HEAD`, "--format=%H %cI", "--", ...touched];
+    } else {
+      const afterEpoch = Math.floor(Date.parse(t.timestamp) / 1000);
+      landArgs = ["log", "--reverse", `--since=${afterEpoch}`, "--format=%H %cI", "--", ...touched];
+    }
+    const landRes = git(landArgs, repo.repoRoot);
+    const landLine = landRes.stdout.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+    if (!landLine) {
+      // Work has not been committed yet; skip rather than misclassifying
+      continue;
+    }
+    const [landSha, landIso] = landLine.split(/\s+/);
+    const untilIso = new Date(Date.parse(landIso || t.timestamp) + windowMs).toISOString();
+    // 2. Only commits strictly AFTER the landing commit within the rework window count as rework
+    const lg = git(
+      ["log", `${landSha}..HEAD`, `--until=${untilIso}`, "--name-only", "--pretty=format:%H", "--", ...touched],
+      repo.repoRoot,
+    );
+    const commits = new Set();
+    const reworkedFiles = new Set();
+    let curHash = null;
+    for (const line of lg.stdout.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s) continue;
+      if (/^[0-9a-f]{40}$/i.test(s)) curHash = s;
+      else if (curHash) {
+        commits.add(curHash);
+        reworkedFiles.add(s);
+      }
+    }
+    const hasRework = reworkedFiles.size > 0;
+    if (flags.record && t.run_id) {
+      appendEventFast({
+        kind: "annotation",
+        event_id: makeId("ann"),
+        timestamp: new Date().toISOString(),
+        target_run_id: t.run_id,
+        patch: {
+          rework_within_14d: hasRework,
+          note: hasRework ? `Rework detected in ${commits.size} commit(s) after ${landSha.slice(0, 7)}` : `No rework within ${days}d after landing ${landSha.slice(0, 7)}`,
+        },
+      });
+    }
+    checked.push({
+      runId: t.run_id,
+      timestamp: t.timestamp,
+      landCommit: landSha.slice(0, 7),
+      touchedCount: touched.length,
+      reworked: hasRework,
+      reworkCommits: commits.size,
+      reworkedFiles: [...reworkedFiles],
+    });
+  }
+  const reworkedCount = checked.filter((c) => c.reworked).length;
+  return {
+    ok: true,
+    project: repo.project,
+    windowDays: days,
+    checkedCount: checked.length,
+    reworkedCount,
+    reworkCI: wilsonCI(reworkedCount, checked.length),
+    items: checked,
+  };
+}
+
+function cmdHarvest(flags) {
+  const store = ensureStoreDirs();
+  const backfill = Boolean(flags.backfill);
+  const hostPrefix = `${getHostSlug()}-`;
+
+  if (backfill) {
+    // Strip existing llm_turn rows from THIS host's shards while preserving all non-turn events verbatim
+    const shards = listShardFiles(store);
+    for (const shardPath of shards) {
+      const base = path.basename(shardPath);
+      if (base !== "events.jsonl" && !base.startsWith(hostPrefix)) continue;
+      const kept = [];
+      for (const line of readFileSync(shardPath, "utf8").split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        try {
+          const ev = JSON.parse(line);
+          if (ev.kind === "llm_turn") continue;
+          kept.push(line);
+        } catch {
+          kept.push(line);
+        }
+      }
+      writeFileSync(shardPath, kept.length ? kept.join("\n") + "\n" : "", "utf8");
+    }
+  }
+
+  const { db } = syncDatabase(store, { rebuild: backfill });
+  const ratesCfg = loadRatesConfig(store);
+  const rates = ratesCfg.models;
+  const quotaWeights = ratesCfg.quota_weights;
+  const sinceMs = !backfill && flags.since && flags.since !== "all" ? parseSince(flags.since) : null;
+  const harnessFilter = (flags.harness || "all").toLowerCase();
+  const force = Boolean(flags.force || backfill);
+
+  // Load existing turn_ids, known repo_roots, and task time windows from SQLite
   const existingIds = new Set(db.prepare("SELECT turn_id FROM llm_turns").all().map((r) => r.turn_id));
+  const knownRepoRoots = [
+    ...new Set(
+      [
+        ...db.prepare("SELECT DISTINCT repo_root FROM tasks WHERE repo_root IS NOT NULL").all().map((r) => r.repo_root),
+        ...db.prepare("SELECT DISTINCT repo_root FROM sessions WHERE repo_root IS NOT NULL").all().map((r) => r.repo_root),
+      ].filter(Boolean),
+    ),
+  ].sort((a, b) => b.length - a.length);
+  const gitRootCache = new Map();
+
   const taskRows = db
     .prepare("SELECT run_id, started_at, timestamp, duration_ms, project, mode, driver_model, worker_model FROM tasks WHERE run_id IS NOT NULL")
     .all();
@@ -1880,16 +2854,18 @@ function cmdHarvest(flags) {
   }
 
   const stats = {
+    backfill,
     filesFound: sources.length,
     filesScanned: 0,
     filesSkippedUnchanged: 0,
     newTurnsWritten: 0,
     byHarness: { claude: 0, codex: 0, antigravity: 0 },
     overheadTurnsDetected: 0,
+    gateTurnsDetected: 0,
+    telemetryTurnsDetected: 0,
     matchedToRuns: 0,
   };
 
-  // Group new writes by monthly shard to minimize fs calls
   const shardBuffers = new Map();
   const nowIso = new Date().toISOString();
 
@@ -1914,7 +2890,7 @@ function cmdHarvest(flags) {
       try {
         if (src.harness === "claude") parsed = parseClaudeFile(src.path, sinceMs);
         else if (src.harness === "codex") parsed = parseCodexFile(src.path, sinceMs);
-        else if (src.harness === "antigravity") parsed = parseAntigravityFile(src.path, sinceMs);
+        else if (src.harness === "antigravity") parsed = parseAntigravityFile(src.path, sinceMs, { knownRepoRoots, gitRootCache });
       } catch {
         continue;
       }
@@ -1925,13 +2901,16 @@ function cmdHarvest(flags) {
 
         const match = matchTurnToTaskRun(turn, taskWindows);
         const priced = estimateTurnCostUsd(turn, rates);
+        const quotaFeu = computeQuotaFeuProxy(turn, quotaWeights);
+        const { explicit_run_id: _dropRunHint, ...cleanTurn } = turn;
         const record = {
           schema_version: SCHEMA_VERSION,
-          ...turn,
+          ...cleanTurn,
           matched_run_id: match.matched_run_id,
           role_in_run: match.role_in_run,
           estimated_cost_usd: priced.cost,
           cost_source: priced.source,
+          quota_feu: quotaFeu,
         };
 
         const shardPath = currentShardPath(store.eventsDir, record.timestamp);
@@ -1940,7 +2919,11 @@ function cmdHarvest(flags) {
 
         stats.newTurnsWritten++;
         stats.byHarness[src.harness]++;
-        if (record.is_bench_overhead) stats.overheadTurnsDetected++;
+        if (record.is_bench_overhead) {
+          stats.overheadTurnsDetected++;
+          if (record.bench_call_kind === "gate") stats.gateTurnsDetected++;
+          else stats.telemetryTurnsDetected++;
+        }
         if (record.matched_run_id) stats.matchedToRuns++;
       }
 
@@ -1954,7 +2937,6 @@ function cmdHarvest(flags) {
   }
   db.close();
 
-  // Flush new turns to git-tracked monthly JSONL shards and sync SQLite
   for (const [shardPath, lines] of shardBuffers.entries()) {
     appendFileSync(shardPath, lines.join("\n") + "\n", "utf8");
   }
@@ -2132,7 +3114,7 @@ function pct(num, den) {
 
 function summarizeTasks(tasks) {
   const total = tasks.length;
-  const byMode = { inline: 0, probe: 0, build: 0, review_fix: 0 };
+  const byMode = { inline: 0, probe: 0, build: 0, judge: 0, review_fix: 0 };
   for (const t of tasks) byMode[t.mode] = (byMode[t.mode] || 0) + 1;
 
   const builds = tasks.filter((t) => t.mode === "build");
@@ -2140,6 +3122,23 @@ function summarizeTasks(tasks) {
   const step0Stops = builds.filter((t) => t.outcome === "step0_stop" || (t.step0_stops || 0) > 0).length;
   const escalations = tasks.filter((t) => t.outcome === "escalated_inline" || (t.strikes_write || 0) > 0).length;
   const providerErrors = tasks.filter((t) => t.outcome === "provider_error").length;
+  const rescuedProviderErrors = builds.filter(
+    (t) => t.outcome === "provider_error" && (t.files_changed || 0) > 0 && t.oracle_passed === 1,
+  ).length;
+
+  // Write builds = builds where the worker actually attempted edits (excludes zero-write Step-0 stops & escalations)
+  const writeBuilds = builds.filter(
+    (t) =>
+      (t.files_changed || 0) > 0 ||
+      t.outcome === "accepted" ||
+      t.outcome === "oracle_failed" ||
+      t.outcome === "review_rejected",
+  );
+  const writeBuildsPassed = writeBuilds.filter(
+    (t) => t.outcome === "accepted" || (t.outcome === "provider_error" && t.oracle_passed === 1),
+  ).length;
+  const writeQualityCI = wilsonCI(writeBuildsPassed, writeBuilds.length);
+  const dispatchGreenCI = wilsonCI(buildFirstPass, builds.length);
 
   const allowlistViolations = tasks.reduce((s, t) => s + (t.allowlist_violations || 0), 0);
   const oracleTampers = tasks.filter((t) => t.oracle_tampered).length;
@@ -2148,6 +3147,9 @@ function summarizeTasks(tasks) {
 
   const annotatedReg = tasks.filter((t) => t.regression === 0 || t.regression === 1);
   const regressions = annotatedReg.filter((t) => t.regression === 1).length;
+  const reworkChecked = tasks.filter((t) => t.rework_within_14d === 0 || t.rework_within_14d === 1);
+  const reworkHits = reworkChecked.filter((t) => t.rework_within_14d === 1).length;
+  const reworkCI = wilsonCI(reworkHits, reworkChecked.length);
   const qualities = tasks.map((t) => t.quality).filter((q) => typeof q === "number");
 
   const durations = tasks.map((t) => t.duration_ms).filter((x) => typeof x === "number").sort((a, b) => a - b);
@@ -2155,6 +3157,16 @@ function summarizeTasks(tasks) {
   const buildLines = builds
     .map((t) => (t.lines_added || 0) + (t.lines_removed || 0))
     .filter((x) => x > 0)
+    .sort((a, b) => a - b);
+
+  const acceptedTasks = tasks.filter((t) => t.outcome === "accepted" || (t.outcome === "provider_error" && t.oracle_passed === 1));
+  const driverTokPerAccepted = acceptedTasks
+    .map((t) => t.harvested_driver_tokens)
+    .filter((x) => typeof x === "number" && x > 0)
+    .sort((a, b) => a - b);
+  const workerTokPerAccepted = acceptedTasks
+    .map((t) => t.harvested_worker_tokens)
+    .filter((x) => typeof x === "number" && x > 0)
     .sort((a, b) => a - b);
 
   const totalLinesAdded = tasks.reduce((s, t) => s + (t.lines_added || 0), 0);
@@ -2166,10 +3178,17 @@ function summarizeTasks(tasks) {
     total,
     byMode,
     buildsCount: builds.length,
+    writeBuildsCount: writeBuilds.length,
+    writeBuildsPassed,
+    writeBuildQualityPct: writeQualityCI.ratePct,
+    writeQualityCI,
+    dispatchGreenCI,
     buildFirstPassPct: pct(buildFirstPass, builds.length),
+    step0StopsCount: step0Stops,
     step0StopPct: pct(step0Stops, builds.length),
     escalationPct: pct(escalations, builds.length),
     providerErrors,
+    rescuedProviderErrors,
     allowlistViolations,
     oracleTampers,
     forbiddenCatches,
@@ -2177,11 +3196,16 @@ function summarizeTasks(tasks) {
     regressionsCount: regressions,
     regressionAnnotatedCount: annotatedReg.length,
     regressionPct: pct(regressions, annotatedReg.length),
+    reworkCheckedCount: reworkChecked.length,
+    reworkHits,
+    reworkCI,
     avgQuality: qualities.length ? Math.round((qualities.reduce((a, b) => a + b, 0) / qualities.length) * 100) / 100 : null,
     medianDurationMs: percentile(durations, 50),
     p90DurationMs: percentile(durations, 90),
     medianToolOverheadMs: percentile(toolOverheadMs, 50),
     medianBuildLines: percentile(buildLines, 50),
+    medianDriverTokensPerAccepted: percentile(driverTokPerAccepted, 50),
+    medianWorkerTokensPerAccepted: percentile(workerTokPerAccepted, 50),
     totalLinesAdded,
     totalLinesRemoved,
     costLoggedRuns: costRuns.length,
@@ -2203,12 +3227,41 @@ function summarizeUsageTurns(turns) {
     total: 0,
     costUsd: 0,
     pricedTurns: 0,
+    quotaFeuProxy: 0,
   };
-  const overhead = { turns: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, thinking: 0, total: 0, costUsd: 0 };
+  const overhead = {
+    turns: 0,
+    gateTurns: 0,
+    telemetryTurns: 0,
+    gateTokens: 0,
+    telemetryTokens: 0,
+    input: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    output: 0,
+    thinking: 0,
+    total: 0,
+    costUsd: 0,
+  };
+  let ctxSum = 0;
+  let peakCtx = 0;
+  const rlPrim = [];
+  const rlSec = [];
 
   for (const u of turns) {
+    if (typeof u.rate_limit_primary_pct === "number") rlPrim.push(u.rate_limit_primary_pct);
+    if (typeof u.rate_limit_secondary_pct === "number") rlSec.push(u.rate_limit_secondary_pct);
+
     if (u.is_bench_overhead) {
       overhead.turns++;
+      const isGate = u.bench_call_kind === "gate";
+      if (isGate) {
+        overhead.gateTurns++;
+        overhead.gateTokens += u.total_tokens || 0;
+      } else {
+        overhead.telemetryTurns++;
+        overhead.telemetryTokens += u.total_tokens || 0;
+      }
       overhead.input += u.input_tokens || 0;
       overhead.cacheRead += u.cache_read_tokens || 0;
       overhead.cacheWrite += u.cache_write_tokens || 0;
@@ -2218,6 +3271,9 @@ function summarizeUsageTurns(turns) {
       overhead.costUsd += u.estimated_cost_usd || 0;
     } else {
       net.turns++;
+      const turnCtx = (u.input_tokens || 0) + (u.cache_read_tokens || 0) + (u.cache_write_tokens || 0);
+      ctxSum += turnCtx;
+      if (turnCtx > peakCtx) peakCtx = turnCtx;
       net.input += u.input_tokens || 0;
       net.cacheRead += u.cache_read_tokens || 0;
       net.cacheWrite += u.cache_write_tokens || 0;
@@ -2227,6 +3283,7 @@ function summarizeUsageTurns(turns) {
       net.thinking += u.thinking_tokens || 0;
       net.thinkingChars += u.thinking_chars || 0;
       net.total += u.total_tokens || 0;
+      if (typeof u.quota_feu === "number") net.quotaFeuProxy += u.quota_feu;
       if (u.estimated_cost_usd != null) {
         net.costUsd += u.estimated_cost_usd;
         net.pricedTurns++;
@@ -2237,6 +3294,7 @@ function summarizeUsageTurns(turns) {
   const grossTotal = net.total + overhead.total;
   const netInputPool = net.input + net.cacheRead + net.cacheWrite;
   net.costUsd = Math.round(net.costUsd * 10000) / 10000;
+  net.quotaFeuProxy = Math.round(net.quotaFeuProxy);
   overhead.costUsd = Math.round(overhead.costUsd * 10000) / 10000;
 
   return {
@@ -2244,33 +3302,46 @@ function summarizeUsageTurns(turns) {
     grossTokens: grossTotal,
     net,
     overhead,
+    avgCtxK: net.turns ? Math.round((ctxSum / net.turns / 1000) * 10) / 10 : null,
+    peakCtxK: peakCtx ? Math.round((peakCtx / 1000) * 10) / 10 : null,
     cacheReadPct: pct(net.cacheRead, netInputPool),
     thinkingSharePct: pct(net.thinking, net.output),
     benchOverheadTokenPct: grossTotal > 0 ? Math.round((overhead.total / grossTotal) * 10000) / 100 : 0,
+    telemetryOverheadTokenPct: grossTotal > 0 ? Math.round((overhead.telemetryTokens / grossTotal) * 10000) / 100 : 0,
+    gateOverheadTokenPct: grossTotal > 0 ? Math.round((overhead.gateTokens / grossTotal) * 10000) / 100 : 0,
     benchOverheadTurnPct: pct(overhead.turns, net.turns + overhead.turns),
+    rateLimitPrimaryMaxPct: rlPrim.length ? Math.max(...rlPrim) : null,
+    rateLimitSecondaryMaxPct: rlSec.length ? Math.max(...rlSec) : null,
   };
 }
 
 function buildDiagnostics(overall, usage, byWorker, byTaskKind) {
   const notes = [];
-  if (overall.total < 5 && usage.grossTurns < 20) {
+  if (overall.total < 10) {
     notes.push({
       severity: "info",
-      code: "small-sample",
-      message: `Collected ${overall.total} /surg task(s) and ${usage.grossTurns} LLM turn(s) — accumulate >= 15-20 /surg tasks across projects before tuning thresholds.`,
+      code: "insufficient-n",
+      message: `Collected ${overall.total} /surg task(s) (${overall.writeBuildsCount} write build(s)) — insufficient n (<10) for automated routing shifts. Keep logging or run paired replay sets.`,
     });
   }
-  if (usage.grossTurns >= 10 && usage.benchOverheadTokenPct > 2.0) {
+  if (usage.grossTurns >= 10 && usage.telemetryOverheadTokenPct > 2.0) {
     notes.push({
       severity: "alert",
-      code: "bench-overhead-too-high",
-      message: `surg-bench overhead is ${usage.benchOverheadTokenPct}% of gross tokens (${usage.overhead.turns} overhead turns). Eliminate any unnecessary CLI invocations during active turns.`,
+      code: "telemetry-overhead-too-high",
+      message: `Pure telemetry overhead is ${usage.telemetryOverheadTokenPct}% of gross tokens (${usage.overhead.telemetryTurns} turns; safety gates: ${usage.gateOverheadTokenPct}% / ${usage.overhead.gateTurns} turns). Keep harvest/report strictly offline.`,
     });
   } else if (usage.grossTurns >= 10) {
     notes.push({
       severity: "ok",
       code: "low-bench-overhead",
-      message: `Benchmark overhead is ${usage.benchOverheadTokenPct}% of gross tokens (${usage.overhead.turns}/${usage.grossTurns} turns) — zero-pollution target met.`,
+      message: `Overhead is ${usage.benchOverheadTokenPct}% gross (${usage.gateOverheadTokenPct}% safety gates [${usage.overhead.gateTurns}t], ${usage.telemetryOverheadTokenPct}% telemetry [${usage.overhead.telemetryTurns}t]) — zero-pollution target met.`,
+    });
+  }
+  if (usage.net.turns >= 20 && usage.avgCtxK != null && usage.avgCtxK > 120) {
+    notes.push({
+      severity: "warn",
+      code: "high-avg-context",
+      message: `Average context per turn is ${usage.avgCtxK}k (peak ${usage.peakCtxK}k). Use 'surg-bench.mjs capsule' at verified batch boundaries (>30 Driver turns or >100k ctx) to cut quadratic input burn.`,
     });
   }
   if (usage.net.turns >= 20 && usage.cacheReadPct != null && usage.cacheReadPct < 50) {
@@ -2288,25 +3359,25 @@ function buildDiagnostics(overall, usage, byWorker, byTaskKind) {
       message: `Inline share is ${inlineShare}% (${overall.byMode.inline}/${overall.total}). Check whether bulky multi-file tasks are being hoarded by the Driver.`,
     });
   }
-  if (overall.buildsCount >= 5 && overall.buildFirstPassPct != null && overall.buildFirstPassPct < 70) {
+  if (overall.writeQualityCI.sufficient && overall.writeQualityCI.hiPct < 80) {
     notes.push({
       severity: "warn",
-      code: "low-build-first-pass",
-      message: `Build first-pass acceptance is ${overall.buildFirstPassPct}% (n=${overall.buildsCount}). Tighten upfront specs/invariants or raise default worker effort.`,
+      code: "low-write-build-quality",
+      message: `Write-build quality is ${overall.writeQualityCI.ratePct}% [95% CI: ${overall.writeQualityCI.loPct}-${overall.writeQualityCI.hiPct}%] (n=${overall.writeBuildsCount}). Tighten upfront specs/invariants or raise worker effort.`,
     });
   }
-  if (overall.buildsCount >= 5 && overall.step0StopPct != null && overall.step0StopPct > 25) {
+  if (overall.buildsCount >= 10 && overall.step0StopPct != null && overall.step0StopPct > 30) {
     notes.push({
       severity: "warn",
       code: "high-step0-stops",
-      message: `Step-0 stop rate is ${overall.step0StopPct}% (n=${overall.buildsCount}). Upfront caller/interface recon is missing dependencies.`,
+      message: `Step-0 spec-catch rate is ${overall.step0StopPct}% (n=${overall.buildsCount}). Record recurring SDK/consumer traps via 'lesson add' so briefs catch them upfront.`,
     });
   }
-  if (overall.buildsCount >= 5 && overall.medianBuildLines != null && overall.medianBuildLines < 25) {
+  if (overall.providerErrors >= 2) {
     notes.push({
       severity: "warn",
-      code: "micro-delegation",
-      message: `Median Build diff is only ${overall.medianBuildLines} lines. Raise inline threshold so small edits stay warm in Driver context.`,
+      code: "provider-drops",
+      message: `${overall.providerErrors} upstream provider error(s) observed (${overall.rescuedProviderErrors} rescued via audit). Enforce the 25-turn worker cap and chunk by testable behavior.`,
     });
   }
   if (overall.allowlistViolations > 0 || overall.oracleTampers > 0 || overall.forbiddenCatches > 0) {
@@ -2317,16 +3388,16 @@ function buildDiagnostics(overall, usage, byWorker, byTaskKind) {
     });
   }
   for (const [worker, stats] of Object.entries(byWorker)) {
-    if (stats.buildsCount >= 4 && stats.buildFirstPassPct != null && stats.buildFirstPassPct < 60) {
+    if (stats.writeQualityCI.sufficient && stats.writeQualityCI.hiPct < 75) {
       notes.push({
         severity: "warn",
         code: "weak-worker-tier",
-        message: `Worker ${worker} has ${stats.buildFirstPassPct}% first-pass Build acceptance (n=${stats.buildsCount}).`,
+        message: `Worker ${worker} write-build quality is ${stats.writeQualityCI.ratePct}% [95% CI: ${stats.writeQualityCI.loPct}-${stats.writeQualityCI.hiPct}%] (n=${stats.writeBuildsCount}).`,
       });
     }
   }
   for (const [kind, stats] of Object.entries(byTaskKind)) {
-    if (stats.buildsCount >= 4 && stats.escalationPct != null && stats.escalationPct > 40) {
+    if (stats.buildsCount >= 10 && stats.escalationPct != null && stats.escalationPct > 40) {
       notes.push({
         severity: "warn",
         code: "high-escalation-task-kind",
@@ -2479,17 +3550,19 @@ function renderText(r) {
     `Store: ${r.dataDir} (git=${r.gitTracked}, shards=${r.shardCount}) | Sessions: ${r.sessionsCount} | /surg Tasks: ${o.total} | LLM Turns: ${u.grossTurns}`,
   );
   out.push(
-    `Usage (NET):      turns=${u.net.turns} | total=${fmtTok(u.net.total)} (in=${fmtTok(u.net.input)}, cache_read=${fmtTok(u.net.cacheRead)} [${fmtPct(u.cacheReadPct)}], cache_write=${fmtTok(u.net.cacheWrite)}, out=${fmtTok(u.net.output)}, think=${fmtTok(u.net.thinking)}) | est_cost=${fmtUsd(u.net.pricedTurns ? u.net.costUsd : null)}`,
+    `Usage (NET):      turns=${u.net.turns} | total=${fmtTok(u.net.total)} (in=${fmtTok(u.net.input)}, cache_read=${fmtTok(u.net.cacheRead)} [${fmtPct(u.cacheReadPct)}], cache_write=${fmtTok(u.net.cacheWrite)}, out=${fmtTok(u.net.output)}, think=${fmtTok(u.net.thinking)}) | avg_ctx=${u.avgCtxK ?? "—"}k (peak ${u.peakCtxK ?? "—"}k) | est_cost=${fmtUsd(u.net.pricedTurns ? u.net.costUsd : null)}`,
   );
   out.push(
-    `Usage (OVERHEAD): turns=${u.overhead.turns} (${fmtPct(u.benchOverheadTurnPct)}) | tokens=${fmtTok(u.overhead.total)} (${u.benchOverheadTokenPct}% of gross) | med_cli_runtime=${fmtMs(o.medianToolOverheadMs)}`,
+    `Usage (OVERHEAD): total=${u.benchOverheadTokenPct}% gross (${u.overhead.turns}t) | gates=${u.gateOverheadTokenPct}% (${u.overhead.gateTurns}t) | telemetry=${u.telemetryOverheadTokenPct}% (${u.overhead.telemetryTurns}t) | med_cli_runtime=${fmtMs(o.medianToolOverheadMs)}`,
   );
   if (o.total > 0) {
+    const wq = o.writeQualityCI;
+    const wqStr = wq.n ? `${fmtPct(wq.ratePct)} [95%CI ${fmtPct(wq.loPct)}-${fmtPct(wq.hiPct)}]${wq.sufficient ? "" : " (n<10)"}` : "—";
     out.push(
-      `/surg Tasks: inline=${o.byMode.inline || 0} | probe=${o.byMode.probe || 0} | build=${o.byMode.build || 0} | 1st-pass=${fmtPct(o.buildFirstPassPct)} | step0=${fmtPct(o.step0StopPct)} | escal=${fmtPct(o.escalationPct)} | med=${fmtMs(o.medianDurationMs)} | loc=+${o.totalLinesAdded}/-${o.totalLinesRemoved}`,
+      `/surg Tasks: inline=${o.byMode.inline || 0} | probe=${o.byMode.probe || 0} | build=${o.byMode.build || 0} | write_qual=${wqStr} | dispatch_green=${fmtPct(o.buildFirstPassPct)} | step0_catch=${o.step0StopsCount} | rescued=${o.rescuedProviderErrors} | med=${fmtMs(o.medianDurationMs)}`,
     );
     out.push(
-      `Safety Gates: allowlist=${o.allowlistViolations} | oracle_tamper=${o.oracleTampers} | forbidden=${o.forbiddenCatches} | doubts=${o.unresolvedDoubts}`,
+      `Safety Gates: allowlist=${o.allowlistViolations} | oracle_tamper=${o.oracleTampers} | forbidden=${o.forbiddenCatches} | doubts=${o.unresolvedDoubts} | rework_14d=${o.reworkCheckedCount ? `${o.reworkHits}/${o.reworkCheckedCount}` : "—"}`,
     );
   }
 
@@ -2717,6 +3790,413 @@ function renderHtml(r) {
 </body></html>`;
 }
 
+function cmdRecon(flags) {
+  const cwd = flags.cwd ? path.resolve(flags.cwd) : process.cwd();
+  const repo = getRepoContext(cwd);
+  const project = flags.project || repo.project;
+  const store = ensureStoreDirs();
+
+  let branch = "(non-git)";
+  let head = "(none)";
+  let dirtyCount = 0;
+  let recentCommits = [];
+  if (repo.isGit) {
+    branch = git(["rev-parse", "--abbrev-ref", "HEAD"], repo.repoRoot).stdout.trim() || "(detached)";
+    head = git(["rev-parse", "--short", "HEAD"], repo.repoRoot).stdout.trim() || "(unborn)";
+    const st = git(["status", "--porcelain=v1"], repo.repoRoot);
+    if (st.status === 0) dirtyCount = st.stdout.split(/\r?\n/).filter(Boolean).length;
+    const lg = git(["log", "--oneline", "-n", "5"], repo.repoRoot);
+    if (lg.status === 0) recentCommits = lg.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  }
+
+  const stackMarkers = [
+    ["package.json", "node/js"],
+    ["tsconfig.json", "typescript"],
+    ["CMakeLists.txt", "cmake/c++"],
+    ["pyproject.toml", "python"],
+    ["Cargo.toml", "rust"],
+    ["go.mod", "go"],
+    ["Makefile", "make"],
+    ["AGENTS.md", "AGENTS.md"],
+    ["CLAUDE.md", "CLAUDE.md"],
+  ];
+  const detectedStacks = stackMarkers.filter(([f]) => existsSync(path.join(repo.repoRoot, f))).map(([, tag]) => tag);
+
+  const ignoreTop = new Set([".git", "node_modules", "dist", "build", "out", ".venv", "__pycache__", ".next", "target"]);
+  let topEntries = [];
+  try {
+    topEntries = readdirSync(repo.repoRoot, { withFileTypes: true })
+      .filter((e) => !ignoreTop.has(e.name))
+      .map((e) => (e.isDirectory() ? `${e.name}/` : e.name))
+      .sort()
+      .slice(0, 20);
+  } catch {}
+
+  let activeLessons = [];
+  if (existsSync(store.dbPath) || listShardFiles(store).length > 0) {
+    const { db } = syncDatabase(store);
+    activeLessons = db
+      .prepare("SELECT lesson_id, project, rule, check_cmd, evidence_runs_json FROM lessons WHERE LOWER(project) IN (LOWER(?), 'global') AND status = 'active' ORDER BY updated_at DESC LIMIT ?")
+      .all(project, MAX_ACTIVE_LESSONS_PER_PROJECT)
+      .map((l) => ({
+        id: l.lesson_id,
+        project: l.project,
+        rule: l.rule,
+        check: l.check_cmd,
+        n: JSON.parse(l.evidence_runs_json || "[]").length,
+      }));
+    db.close();
+  }
+
+  const payload = {
+    ok: true,
+    project,
+    repoRoot: repo.repoRoot,
+    isGit: repo.isGit,
+    branch,
+    head,
+    dirtyCount,
+    detectedStacks,
+    topEntries,
+    recentCommits,
+    activeLessons,
+  };
+  if ((flags.format || "text").toLowerCase() === "json") return payload;
+
+  const lines = [
+    `RECON ${project} | ${branch}@${head} | dirty=${dirtyCount} | stack=${detectedStacks.join(",") || "unknown"}`,
+    `TOP: ${topEntries.join("  ")}`,
+  ];
+  if (recentCommits.length) {
+    lines.push(`RECENT:`);
+    for (const c of recentCommits.slice(0, 5)) lines.push(`  ${c.slice(0, 100)}`);
+  }
+  if (activeLessons.length) {
+    lines.push(`GOTCHAS (${activeLessons.length}):`);
+    for (const l of activeLessons.slice(0, 10)) {
+      lines.push(`  - ${l.rule.slice(0, 140)}${l.check ? ` [${l.check}]` : ""} (n=${l.n})`);
+    }
+  }
+  process.stdout.write(lines.slice(0, 35).join("\n") + "\n");
+  return null;
+}
+
+function cmdAdvise(flags) {
+  const r = aggregateReport(flags);
+  const store = ensureStoreDirs();
+  const { db } = syncDatabase(store);
+  const proj = flags.project || null;
+  const activeLessons = proj
+    ? db
+        .prepare("SELECT lesson_id, rule, check_cmd, evidence_runs_json FROM lessons WHERE LOWER(project) IN (LOWER(?), 'global') AND status = 'active' ORDER BY updated_at DESC LIMIT 10")
+        .all(proj)
+    : db.prepare("SELECT lesson_id, project, rule, check_cmd, evidence_runs_json FROM lessons WHERE status = 'active' ORDER BY updated_at DESC LIMIT 10").all();
+  db.close();
+
+  const recommendations = [];
+  const workerArms = [];
+  for (const [workerKey, s] of Object.entries(r.byWorker)) {
+    const ci = s.writeQualityCI;
+    const safetyClean = s.allowlistViolations + s.oracleTampers + s.forbiddenCatches === 0;
+    const verdict = !ci.sufficient
+      ? "insufficient_n"
+      : !safetyClean
+        ? "safety_hold"
+        : ci.loPct >= 80
+          ? "proven_safe"
+          : ci.hiPct < 75
+            ? "underperforming"
+            : "borderline";
+    workerArms.push({
+      worker: workerKey,
+      writeBuilds: s.writeBuildsCount,
+      writeQualityCI: ci,
+      safetyClean,
+      medianWorkerTokens: s.medianWorkerTokensPerAccepted,
+      medianDriverTokens: s.medianDriverTokensPerAccepted,
+      providerErrors: s.providerErrors,
+      verdict,
+    });
+  }
+
+  // 1. Wilson-gated worker routing advice (never overfits n < 10)
+  const provenArms = workerArms.filter((a) => a.verdict === "proven_safe");
+  if (provenArms.length > 0) {
+    provenArms.sort((a, b) => (a.medianWorkerTokens ?? Infinity) - (b.medianWorkerTokens ?? Infinity));
+    const best = provenArms[0];
+    recommendations.push({
+      category: "routing",
+      confidence: "high",
+      action: `Prefer ${best.worker} (Wilson 95% LCB=${best.writeQualityCI.loPct}% >= 80%, n=${best.writeBuilds}, med worker=${fmtTok(best.medianWorkerTokens)}).`,
+    });
+  } else {
+    recommendations.push({
+      category: "routing",
+      confidence: "abstain",
+      action: `Keep Build default at 'high' effort (insufficient n < 10 write builds per arm; n=${r.overall.writeBuildsCount} total). Downshift to 'medium' only for repetitive slices after 1 representative slice passes consumer checks.`,
+    });
+  }
+
+  for (const arm of workerArms.filter((a) => a.verdict === "underperforming")) {
+    recommendations.push({
+      category: "routing",
+      confidence: "high",
+      action: `Demote/escalate ${arm.worker}: Wilson 95% UCB=${arm.writeQualityCI.hiPct}% < 75% (n=${arm.writeBuilds}). Raise effort or switch model family.`,
+    });
+  }
+
+  // 2. Context hygiene advice (turn-level n is large right away!)
+  for (const [harness, u] of Object.entries(r.usageByHarness)) {
+    if (u.net.turns >= 20 && u.avgCtxK != null && u.avgCtxK > 100) {
+      recommendations.push({
+        category: "context_hygiene",
+        confidence: "high",
+        action: `${harness} pool averages ${u.avgCtxK}k ctx/turn (peak ${u.peakCtxK}k across ${u.net.turns} turns). Trigger 'surg-bench.mjs capsule' at verified batch boundaries or >30 Driver turns to reclaim 4x-7x quota.`,
+      });
+    }
+    if (u.rateLimitPrimaryMaxPct != null && u.rateLimitPrimaryMaxPct >= 70) {
+      recommendations.push({
+        category: "quota_balance",
+        confidence: "high",
+        action: `${harness} 5h quota hit ${u.rateLimitPrimaryMaxPct}% peak (7d=${u.rateLimitSecondaryMaxPct ?? "—"}%). Route next worker batch to an alternate provider pool.`,
+      });
+    }
+  }
+
+  // 3. Provider drop resilience advice
+  if (r.overall.providerErrors >= 2) {
+    recommendations.push({
+      category: "reliability",
+      confidence: "high",
+      action: `${r.overall.providerErrors} provider error(s) recorded. Enforce the 25-turn worker soft cap, chunk by testable behavior, and use cross-family 2nd-strike retry before inline escalation.`,
+    });
+  }
+
+  const payload = {
+    ok: true,
+    generatedAt: r.generatedAt,
+    project: proj || "(all)",
+    routingConfidence: provenArms.length ? "statistical_wilson_95" : "insufficient_n",
+    workerArms,
+    activeLessonsCount: activeLessons.length,
+    activeLessons: activeLessons.map((l) => ({ id: l.lesson_id, project: l.project || proj, rule: l.rule, check: l.check_cmd })),
+    recommendations,
+  };
+
+  if ((flags.format || "text").toLowerCase() === "json") return payload;
+  const out = [
+    `=== /surg Adaptive Routing & Efficiency Advisor (${r.generatedAt}) ===`,
+    `Scope: ${payload.project} | Routing Confidence: ${payload.routingConfidence} | Active Gotchas: ${payload.activeLessonsCount}`,
+    ``,
+    `-- Recommendations --`,
+  ];
+  for (const rec of recommendations) {
+    out.push(`  [${rec.category.toUpperCase()} / ${rec.confidence}] ${rec.action}`);
+  }
+  if (activeLessons.length) {
+    out.push(``, `-- Active Gotchas to Inject Before Brief --`);
+    for (const l of activeLessons) out.push(`  - ${l.rule}${l.check_cmd ? ` [check: ${l.check_cmd}]` : ""}`);
+  }
+  process.stdout.write(out.join("\n") + "\n");
+  return null;
+}
+
+function cmdEvolve(flags) {
+  const r = aggregateReport(flags);
+  const store = ensureStoreDirs();
+  const { db } = syncDatabase(store);
+  const replaySet = flags.set || "core";
+  const replayRows = db.prepare("SELECT * FROM replay_runs WHERE replay_set = ? ORDER BY timestamp ASC").all(replaySet);
+  const lessons = db.prepare("SELECT * FROM lessons WHERE status = 'active' ORDER BY updated_at DESC").all();
+  db.close();
+
+  const versions = Object.entries(r.bySkillVersion).map(([ver, s]) => ({
+    version: ver,
+    tasks: s.total,
+    writeBuilds: s.writeBuildsCount,
+    writeQualityCI: s.writeQualityCI,
+    reworkCI: s.reworkCI,
+    medianDriverTokens: s.medianDriverTokensPerAccepted,
+    medianWorkerTokens: s.medianWorkerTokensPerAccepted,
+    safetyViolations: s.allowlistViolations + s.oracleTampers + s.forbiddenCatches,
+  }));
+
+  const proposals = [];
+  if (r.usage.avgCtxK != null && r.usage.avgCtxK > 100) {
+    proposals.push({
+      id: "prop-capsule-cadence",
+      priority: "P0",
+      evidence: `Mean context across ${r.usage.net.turns} net turns is ${r.usage.avgCtxK}k (peak ${r.usage.peakCtxK}k).`,
+      action: "Enforce State Capsule handoffs at verified batch boundaries (>30 Driver turns or >100k ctx) and keep oracle outputs clipped via 'surg-bench.mjs oracle'.",
+      safeToAutoApply: false,
+    });
+  }
+  if (r.overall.providerErrors >= 2) {
+    proposals.push({
+      id: "prop-turn-cap",
+      priority: "P1",
+      evidence: `${r.overall.providerErrors} upstream provider drop(s) observed (${r.overall.rescuedProviderErrors} rescued).`,
+      action: "Verify workers respect the 25-turn soft cap in references/worker.md and split multi-module work by testable behavior.",
+      safeToAutoApply: false,
+    });
+  }
+  if (replayRows.length === 0) {
+    proposals.push({
+      id: "prop-seed-replay",
+      priority: "P1",
+      evidence: `0 paired replay runs recorded for set "${replaySet}".`,
+      action: `Freeze 3-5 representative tasks with 'surg-bench.mjs replay add --set ${replaySet}' so future skill versions compare on identical base commits + oracles.`,
+      safeToAutoApply: false,
+    });
+  }
+  if (r.overall.reworkCheckedCount > 0 && r.overall.reworkHits > 0) {
+    proposals.push({
+      id: "prop-rework-audit",
+      priority: "P1",
+      evidence: `14-day rework detected on ${r.overall.reworkHits}/${r.overall.reworkCheckedCount} accepted runs.`,
+      action: "Inspect reworked files via 'surg-bench.mjs rework' and codify recurring gaps via 'lesson add' or Judge triggers.",
+      safeToAutoApply: false,
+    });
+  }
+
+  const payload = {
+    ok: true,
+    generatedAt: r.generatedAt,
+    versions,
+    replaySet,
+    replayRunsCount: replayRows.length,
+    activeLessonsCount: lessons.length,
+    proposals,
+  };
+
+  if ((flags.format || "md").toLowerCase() === "json") return payload;
+  const lines = [
+    `# /surg Weekly Evolution Digest (${r.generatedAt})`,
+    ``,
+    `## Skill Version Cohorts (Historical — Confirm Changes on Paired Replay Sets)`,
+    `| Version | Tasks | Write Builds | Write Quality (Wilson 95% CI) | Med Driver Tok | Med Worker Tok | Safety Catches |`,
+    `|---|---:|---:|---|---:|---:|---:|`,
+  ];
+  for (const v of versions) {
+    const ci = v.writeQualityCI;
+    const ciStr = ci.n ? `${fmtPct(ci.ratePct)} [${fmtPct(ci.loPct)}-${fmtPct(ci.hiPct)}]${ci.sufficient ? "" : " (n<10)"}` : "—";
+    lines.push(
+      `| \`${v.version}\` | ${v.tasks} | ${v.writeBuilds} | ${ciStr} | ${fmtTok(v.medianDriverTokens)} | ${fmtTok(v.medianWorkerTokens)} | ${v.safetyViolations} |`,
+    );
+  }
+  lines.push(``, `## Evidence-Backed Proposals (Human-Approved Promotion Only)`);
+  if (!proposals.length) lines.push(`- No pending changes; all telemetry guardrails are green.`);
+  for (const p of proposals) {
+    lines.push(`- **[${p.priority}] \`${p.id}\`:** ${p.action} *(Evidence: ${p.evidence})*`);
+  }
+  lines.push(``);
+  process.stdout.write(lines.join("\n"));
+  return null;
+}
+
+function cmdStats(flags) {
+  const r = aggregateReport(flags);
+  const by = (flags.by || "worker").toLowerCase();
+  const groups =
+    by === "kind"
+      ? r.byTaskKind
+      : by === "project"
+        ? r.byProject
+        : by === "version"
+          ? r.bySkillVersion
+          : r.byWorker;
+
+  const pools = {};
+  for (const [h, s] of Object.entries(r.usageByHarness)) {
+    pools[h] = {
+      netTurns: s.net.turns,
+      netTokens: s.net.total,
+      avgCtxK: s.avgCtxK,
+      peakCtxK: s.peakCtxK,
+      cacheReadPct: s.cacheReadPct,
+      gateOverheadPct: s.gateOverheadTokenPct,
+      telemetryOverheadPct: s.telemetryOverheadTokenPct,
+      rateLimitPrimaryMaxPct: s.rateLimitPrimaryMaxPct,
+      rateLimitSecondaryMaxPct: s.rateLimitSecondaryMaxPct,
+      feuProxy: s.net.quotaFeuProxy,
+    };
+  }
+
+  const payload = {
+    ok: true,
+    generatedAt: r.generatedAt,
+    groupedBy: by,
+    overall: {
+      tasks: r.overall.total,
+      writeBuilds: r.overall.writeBuildsCount,
+      writeQualityCI: r.overall.writeQualityCI,
+      dispatchGreenCI: r.overall.dispatchGreenCI,
+      step0SpecCatches: r.overall.step0StopsCount,
+      providerErrors: r.overall.providerErrors,
+      rescuedProviderErrors: r.overall.rescuedProviderErrors,
+      reworkCI: r.overall.reworkCI,
+      medianDriverTokensPerAccepted: r.overall.medianDriverTokensPerAccepted,
+      medianWorkerTokensPerAccepted: r.overall.medianWorkerTokensPerAccepted,
+      safetyViolations: r.overall.allowlistViolations + r.overall.oracleTampers + r.overall.forbiddenCatches,
+    },
+    pools,
+    groups: Object.fromEntries(
+      Object.entries(groups).map(([k, s]) => [
+        k,
+        {
+          total: s.total,
+          writeBuilds: s.writeBuildsCount,
+          writeQualityCI: s.writeQualityCI,
+          dispatchGreenCI: s.dispatchGreenCI,
+          step0SpecCatches: s.step0StopsCount,
+          rescuedProviderErrors: s.rescuedProviderErrors,
+          reworkCI: s.reworkCI,
+          medianDriverTokensPerAccepted: s.medianDriverTokensPerAccepted,
+          medianWorkerTokensPerAccepted: s.medianWorkerTokensPerAccepted,
+          medianDurationMs: s.medianDurationMs,
+        },
+      ]),
+    ),
+    diagnostics: r.diagnostics,
+  };
+
+  if ((flags.format || "text").toLowerCase() === "json") return payload;
+
+  const o = payload.overall;
+  const fmtCI = (ci) =>
+    !ci || !ci.n
+      ? "—"
+      : `${fmtPct(ci.ratePct)} [95%CI ${fmtPct(ci.loPct)}-${fmtPct(ci.hiPct)}]${ci.sufficient ? "" : " (insufficient n)"}`;
+  const out = [
+    `=== /surg Statistical Health & Per-Pool Stats (${r.generatedAt}) ===`,
+    `Write-Build Quality: ${fmtCI(o.writeQualityCI)} (n=${o.writeBuilds}, rescued=${o.rescuedProviderErrors})`,
+    `Dispatch-to-Green:   ${fmtCI(o.dispatchGreenCI)} (Step-0 spec catches=${o.step0SpecCatches}, provider drops=${o.providerErrors})`,
+    `14-Day Rework Rate:  ${fmtCI(o.reworkCI)} | Safety Violations: ${o.safetyViolations}`,
+    `Median Tokens / Accepted Task: driver=${fmtTok(o.medianDriverTokensPerAccepted)} | worker=${fmtTok(o.medianWorkerTokensPerAccepted)}`,
+    ``,
+    `-- Per-Pool Usage (Primary Quota View) --`,
+  ];
+  for (const [h, p] of Object.entries(pools)) {
+    const rl =
+      p.rateLimitPrimaryMaxPct != null || p.rateLimitSecondaryMaxPct != null
+        ? ` rl=${p.rateLimitPrimaryMaxPct ?? "—"}%/${p.rateLimitSecondaryMaxPct ?? "—"}%`
+        : "";
+    out.push(
+      `  ${h.padEnd(14)} turns=${String(p.netTurns).padEnd(5)} net=${fmtTok(p.netTokens).padEnd(8)} avg_ctx=${String((p.avgCtxK ?? "—") + "k").padEnd(7)} peak=${String((p.peakCtxK ?? "—") + "k").padEnd(7)} cache=${fmtPct(p.cacheReadPct).padEnd(6)} feu_proxy=${fmtTok(p.feuProxy)}${rl}`,
+    );
+  }
+  out.push(``, `-- Breakdown by ${by} (Wilson 95% CI) --`);
+  for (const [k, g] of Object.entries(payload.groups)) {
+    out.push(
+      `  ${k.padEnd(32)} write_qual=${fmtCI(g.writeQualityCI)} | med_drv=${fmtTok(g.medianDriverTokensPerAccepted)} | med_wrk=${fmtTok(g.medianWorkerTokensPerAccepted)}`,
+    );
+  }
+  out.push(``, `-- Diagnostics --`);
+  for (const d of r.diagnostics) out.push(`  [${d.severity.toUpperCase()}] ${d.message}`);
+  process.stdout.write(out.join("\n") + "\n");
+  return null;
+}
+
 function cmdReport(flags) {
   const report = aggregateReport(flags);
   const fmt = (flags.format || "text").toLowerCase();
@@ -2795,24 +4275,27 @@ function cmdDoctor() {
 }
 
 function printHelp() {
-  process.stdout.write(`surg-bench — Zero-overhead git gate + 3-harness usage harvester + git-synced SQLite DB
+  process.stdout.write(`surg-bench v2.0 — Zero-overhead git/oracle gates + 3-harness usage harvester + statistical telemetry
 
-Hot-Path Commands (O(1), never touch SQLite or logs):
-  baseline      --mode <build|probe> [--allow <csv>] [--oracle <csv>] [--driver p/m@e] [--worker p/m@e] [--task-kind k]
+Hot-Path Commands (O(1), never touch SQLite or logs except recon/capsule read):
+  baseline      --mode <build|probe|judge> [--allow <csv>] [--oracle <csv>] [--driver p/m@e] [--worker p/m@e] [--task-kind k]
+  oracle        --run <runId> --cmd "<oracle cmd>" [--tail 20]    Hash-verify & run oracle with clipped tail + temp log
   audit         --run <runId> [--record --outcome <...> --oracle-passed true|false --unresolved-doubts true|false]
+  recon         [--cwd <repo>] [--project <p>] [--format text|json]  Budget-capped <=35-line repo snapshot + active gotchas
+  capsule       [--since <sha|runId>] [--project <p>] [--out <file>] [--decisions "..."] [--risks "..."] [--next "..."]
 
-Offline Telemetry & Analytics Commands (run out-of-band):
-  harvest       [--since 7d|30d|all] [--harness all|claude|codex|antigravity] [--force]
+Offline Telemetry, Stats & Closed-Loop Commands (run out-of-band):
+  harvest       [--since 7d|30d|all] [--harness all|claude|codex|antigravity] [--force] [--backfill]
+  stats         [--by worker|kind|project|version] [--since 7d|30d] [--project <p>] [--format text|json]
+  advise        [--project <p>] [--since 30d] [--format text|json]   Wilson-gated routing + context/quota recommendations
+  evolve        [--since 30d] [--set <replaySet>] [--format md|json] Weekly evolution digest & human-approved proposals
   report        [--project <p>] [--since 7d|30d] [--harness h] [--model m] [--format text|md|json|csv|html] [--out file]
-  sql           "<SELECT ...>" [--format json|table]   (tables: sessions, tasks, llm_turns, annotations; views: v_tasks, v_daily_usage, v_model_efficiency)
-  annotate      (--id <eventId> | --run <runId>) [--regression true|false] [--quality 1-5] [--cost-usd <n>] [--note <str>]
-  record        Log standalone task manually (auto-enriches from --run if present)
-  session-start / session-end
-  init-store    <dir>                                  Pin default telemetry repo directory in ~/.surg-config.json
-  sync-db       [--rebuild]                            Rebuild/sync surg.sqlite from events/*.jsonl
-  sync-status                                          Git sync status of telemetry repo
-  git-sync      [--pull] [--commit] [--push] [-m msg]  Explicitly sync telemetry shards via git
-  list / doctor
+  lesson        <add|list|retire> [--project <p>] [--rule "..."] [--run <runId>] [--check "<cmd>"] [--id <lessonId>]
+  replay        <init|add|record|compare> --set <name> [--id <taskId>] [--base <sha>] [--oracle "<cmd>"] [--variant <v>]
+  rework        [--cwd <repo>] [--days 14] [--record]             Check 14-day git rework on accepted /surg runs
+  sql           "<SELECT ...>" [--format json|table]
+  annotate      (--id <eventId> | --run <runId>) [--regression true|false] [--quality 1-5] [--oracle-passed true|false] [--cost-usd <n>] [--note <str>]
+  record / session-start / session-end / init-store / sync-db / sync-status / git-sync / list / doctor
 `);
 }
 
@@ -2829,11 +4312,20 @@ function main() {
   else if (cmd === "session-start") result = cmdSessionStart(flags);
   else if (cmd === "session-end") result = cmdSessionEnd(flags);
   else if (cmd === "baseline") result = cmdBaseline(flags);
+  else if (cmd === "oracle") result = cmdOracle(flags);
   else if (cmd === "audit") result = cmdAudit(flags);
+  else if (cmd === "recon") result = cmdRecon(flags);
+  else if (cmd === "capsule") result = cmdCapsule(flags);
   else if (cmd === "record") result = cmdRecord(flags);
   else if (cmd === "annotate") result = cmdAnnotate(flags);
   else if (cmd === "harvest") result = cmdHarvest(flags);
+  else if (cmd === "stats") result = cmdStats(flags);
+  else if (cmd === "advise") result = cmdAdvise(flags);
+  else if (cmd === "evolve") result = cmdEvolve(flags);
   else if (cmd === "report") result = cmdReport(flags);
+  else if (cmd === "lesson") result = cmdLesson(positionals, flags);
+  else if (cmd === "replay") result = cmdReplay(positionals, flags);
+  else if (cmd === "rework") result = cmdRework(flags);
   else if (cmd === "sql") result = cmdSql(positionals, flags);
   else if (cmd === "sync-db") result = cmdSyncDb(flags);
   else if (cmd === "sync-status") result = cmdSyncStatus();
@@ -2847,7 +4339,7 @@ function main() {
 
   if (result !== null && result !== undefined) {
     process.stdout.write(JSON.stringify(result) + "\n");
-    if (result.ok === false && cmd !== "baseline") process.exit(1);
+    if (result.ok === false && cmd !== "baseline" && cmd !== "oracle") process.exit(1);
   }
 }
 

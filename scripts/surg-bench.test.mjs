@@ -33,6 +33,7 @@ function runCli(args, env = {}, cwd = process.cwd()) {
 function initGitRepo() {
   const repo = makeTmp("surg-repo-");
   runGit(["init", "-q"], repo);
+  runGit(["config", "core.autocrlf", "false"], repo);
   runGit(["config", "user.email", "test@example.com"], repo);
   runGit(["config", "user.name", "Test User"], repo);
   mkdirSync(path.join(repo, "src"), { recursive: true });
@@ -390,5 +391,310 @@ describe("surg-bench 3-harness usage harvesting, overhead separation & git-sync"
     assert.match(tracked, /events\/box1-\d{4}-\d{2}\.jsonl/);
     assert.doesNotMatch(tracked, /surg\.sqlite/);
     assert.doesNotMatch(tracked, /baselines\//);
+  });
+});
+
+describe("surg-bench v2.0 regression fixes, clipped oracle, capsule, lessons, replay & rework", () => {
+  it("filters Codex Desktop 0-token mirrors, parses archived sessions + rate_limits + cumulative counters, fixes Antigravity Content-body project bug, splits gate vs telemetry overhead, and supports --backfill", () => {
+    const store = makeTmp("surg-store-v2-");
+    const repo = initGitRepo();
+    const codexLive = makeTmp("surg-cx-live-");
+    const codexArch = makeTmp("surg-cx-arch-");
+    const agyDir = makeTmp("surg-agy-v2-");
+    const env = { SURG_DATA_DIR: store, SURG_HOST_SLUG: "v2box" };
+
+    // Record a task anchored to `repo` so knownRepoRoots contains it
+    const base = JSON.parse(
+      runCli(
+        ["baseline", "--mode", "build", "--allow", "src/app.js", "--oracle", "src/oracle.test.js", "--driver", "antigravity-t3/gemini-4-neon@xhigh", "--worker", "codex/gpt-6.2-sol@high", "--cwd", repo],
+        env,
+      ).stdout,
+    );
+    const repoProj = path.basename(repo);
+    runCli(["audit", "--run", base.runId, "--record", "--outcome", "accepted", "--oracle-passed", "true", "--cwd", repo], env);
+
+    const tsA = "2026-12-06T10:00:01.000Z";
+    const tsB = "2026-12-06T10:00:05.000Z";
+    const tsC = "2026-12-06T10:00:09.000Z";
+
+    // Codex live: synthetic Codex Desktop 0-token mirror (MUST BE SKIPPED)
+    writeFileSync(
+      path.join(codexLive, "mirror.jsonl"),
+      [
+        JSON.stringify({ type: "session_meta", payload: { id: "mirror1", originator: "Codex Desktop", source: "vscode", cwd: "D:\\25-EASY FACEBOOK" } }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: tsA,
+          payload: {
+            type: "token_count",
+            info: {
+              last_token_usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, total_tokens: 2990 },
+              total_token_usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, total_tokens: 2990 },
+            },
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // Codex archived: real session with turn_context, rate_limits, and cumulative-only 2nd event
+    writeFileSync(
+      path.join(codexArch, "arch-1.jsonl"),
+      [
+        JSON.stringify({ type: "session_meta", payload: { id: "arch_ses_1", source: "subagent", cwd: repo } }),
+        JSON.stringify({ type: "turn_context", payload: { model: "gpt-6.2-sol", cwd: repo, effort: "high" } }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: tsA,
+          ordinal: 1,
+          payload: {
+            type: "token_count",
+            info: {
+              last_token_usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 100, total_tokens: 1100 },
+              total_token_usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 100, total_tokens: 1100 },
+            },
+            rate_limits: { primary: { used_percent: 12.5 }, secondary: { used_percent: 4.0 } },
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: tsB,
+          ordinal: 2,
+          payload: {
+            type: "token_count",
+            info: {
+              total_token_usage: { input_tokens: 1500, cached_input_tokens: 1200, output_tokens: 250, total_tokens: 1750 },
+            },
+            rate_limits: { primary: { used_percent: 14.0 }, secondary: { used_percent: 4.5 } },
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // Antigravity: turn 1 has no path, turn 2 has write_file with fake `C:\Out\foo.cpp` in Content AND real `repo` in Path,
+    // turn 3 is a safety-gate turn (`audit --run`), turn 4 is a pure telemetry turn (`report`)
+    const agyLogDir = path.join(agyDir, "p1", "antigravity-acp", "brain", "conv-v2", ".system_generated", "logs");
+    mkdirSync(agyLogDir, { recursive: true });
+    writeFileSync(
+      path.join(agyLogDir, "transcript.jsonl"),
+      [
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: tsA, model: "gemini-4-neon-xhigh", input_tokens: 500, cache_read_tokens: 5000, output_tokens: 100, tool_calls: [] }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: tsB,
+          model: "gemini-4-neon-xhigh",
+          input_tokens: 600,
+          cache_read_tokens: 6000,
+          output_tokens: 200,
+          tool_calls: [{ name: "write_file", args: { Path: path.join(repo, "src", "app.js"), Content: 'const fake = "C:\\Out\\should_not_match.cpp";' } }],
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: tsC,
+          model: "gemini-4-neon-xhigh",
+          input_tokens: 100,
+          cache_read_tokens: 4000,
+          output_tokens: 50,
+          tool_calls: [{ name: "run_command", args: { CommandLine: `node surg-bench.mjs audit --run ${base.runId}` } }],
+        }),
+        JSON.stringify({
+          step_index: 4,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-06T10:00:15.000Z",
+          model: "gemini-4-neon-xhigh",
+          input_tokens: 100,
+          cache_read_tokens: 4000,
+          output_tokens: 50,
+          tool_calls: [{ name: "run_command", args: { CommandLine: "node surg-bench.mjs report --since 7d" } }],
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const h = JSON.parse(
+      runCli(["harvest", "--codex-dir", `${codexLive},${codexArch}`, "--antigravity-dir", agyDir, "--claude-dir", makeTmp("empty-cl-")], env).stdout,
+    );
+    assert.equal(h.ok, true);
+    assert.equal(h.byHarness.codex, 2); // Mirror filtered out; 2 archived turns kept
+    assert.equal(h.byHarness.antigravity, 4);
+    assert.equal(h.gateTurnsDetected, 1);
+    assert.equal(h.telemetryTurnsDetected, 1);
+
+    const cxRows = JSON.parse(
+      runCli(["sql", "SELECT input_tokens, cache_read_tokens, output_tokens, rate_limit_primary_pct FROM llm_turns WHERE harness='codex' ORDER BY timestamp"], env).stdout,
+    ).rows;
+    assert.equal(cxRows[0].input_tokens, 200); // 1000 - 800
+    assert.equal(cxRows[0].rate_limit_primary_pct, 12.5);
+    assert.equal(cxRows[1].input_tokens, 100); // diff: (1500-1000) - (1200-800) = 500 - 400 = 100
+    assert.equal(cxRows[1].output_tokens, 150); // 250 - 100
+    assert.equal(cxRows[1].rate_limit_primary_pct, 14);
+
+    // Antigravity turns must ALL attribute to repoProj (NOT "Out"!), and turn 3 matched explicit run_id
+    const agRows = JSON.parse(
+      runCli(["sql", "SELECT project, bench_call_kind, matched_run_id FROM llm_turns WHERE harness='antigravity' ORDER BY timestamp"], env).stdout,
+    ).rows;
+    assert.equal(agRows.every((r) => r.project === repoProj), true);
+    assert.equal(agRows[2].bench_call_kind, "gate");
+    assert.equal(agRows[2].matched_run_id, base.runId);
+    assert.equal(agRows[3].bench_call_kind, "telemetry");
+
+    // Backfill preserves tasks and re-harvests cleanly without duplicating turns
+    const bf = JSON.parse(
+      runCli(["harvest", "--backfill", "--codex-dir", `${codexLive},${codexArch}`, "--antigravity-dir", agyDir, "--claude-dir", makeTmp("empty-cl2-")], env).stdout,
+    );
+    assert.equal(bf.ok, true);
+    assert.equal(bf.newTurnsWritten, 6);
+    const counts = JSON.parse(runCli(["sql", "SELECT (SELECT COUNT(*) FROM tasks) AS t, (SELECT COUNT(*) FROM llm_turns) AS u"], env).stdout).rows[0];
+    assert.equal(counts.t, 1);
+    assert.equal(counts.u, 6);
+  });
+
+  it("supports clipped hash-verified oracle, read-only judge mode, State Capsule, lessons (dedup + cap + retire), replay compare, stats Wilson CI, and 14-day rework detection", () => {
+    const store = makeTmp("surg-store-v2b-");
+    const repo = initGitRepo();
+    const env = { SURG_DATA_DIR: store, SURG_HOST_SLUG: "v2box" };
+    const proj = path.basename(repo);
+
+    // 1. Clipped oracle passes + saves raw log, then fails closed if oracle file is tampered
+    const base = JSON.parse(
+      runCli(["baseline", "--mode", "build", "--allow", "src/app.js", "--oracle", "src/oracle.test.js", "--cwd", repo], env).stdout,
+    );
+    const oPass = JSON.parse(
+      runCli(["oracle", "--run", base.runId, "--cmd", "node src/oracle.test.js", "--tail", "5", "--cwd", repo], env).stdout,
+    );
+    assert.equal(oPass.ok, true);
+    assert.equal(oPass.passed, true);
+    assert.equal(oPass.oracleHashesOk, true);
+    assert.ok(existsSync(oPass.logPath));
+    // Hot path: oracle must NOT open SQLite
+    assert.equal(existsSync(path.join(store, "surg.sqlite")), false);
+
+    // Tamper with oracle -> refuses to execute
+    writeFileSync(path.join(repo, "src", "oracle.test.js"), "process.exit(0);\n", "utf8");
+    const oTamper = JSON.parse(
+      runCli(["oracle", "--run", base.runId, "--cmd", "node src/oracle.test.js", "--cwd", repo], env).stdout,
+    );
+    assert.equal(oTamper.ok, false);
+    assert.equal(oTamper.oracleHashesOk, false);
+    assert.equal(oTamper.oracleTampered.length, 1);
+
+    // Restore oracle, make valid allowlisted edit, audit & record
+    runGit(["checkout", "--", "src/oracle.test.js"], repo);
+    writeFileSync(path.join(repo, "src", "app.js"), "export function add(a, b) {\n  return a + b + 0;\n}\n", "utf8");
+    const aud = JSON.parse(
+      runCli(["audit", "--run", base.runId, "--record", "--outcome", "accepted", "--oracle-passed", "true", "--cwd", repo], env).stdout,
+    );
+    assert.equal(aud.passGates, true);
+
+    // 2. Judge mode enforces clean read-only checkout
+    const jBase = JSON.parse(runCli(["baseline", "--mode", "judge", "--cwd", repo], env).stdout);
+    assert.equal(JSON.parse(runCli(["audit", "--run", jBase.runId, "--cwd", repo], env).stdout).passGates, true);
+    writeFileSync(path.join(repo, "judge-mutated.txt"), "oops\n", "utf8");
+    assert.equal(JSON.parse(runCli(["audit", "--run", jBase.runId, "--cwd", repo], env).stdout).passGates, false);
+    rmSync(path.join(repo, "judge-mutated.txt"), { force: true });
+
+    // 3. Lessons: add, deduplicate same rule on 2 distinct runs, retire
+    const l1 = JSON.parse(runCli(["lesson", "add", "--project", proj, "--rule", "Check SDK headers first", "--run", base.runId, "--check", "rg SDK"], env).stdout);
+    assert.equal(l1.ok, true);
+    assert.equal(l1.distinctEvidenceCount, 1);
+    const l1DupSameRun = JSON.parse(runCli(["lesson", "add", "--project", proj, "--rule", "Check SDK headers first", "--run", base.runId], env).stdout);
+    assert.equal(l1DupSameRun.distinctEvidenceCount, 1); // same run does NOT double-count!
+    const l1SecondRun = JSON.parse(runCli(["lesson", "add", "--project", proj, "--rule", "Check SDK headers first", "--run", "run_second_123"], env).stdout);
+    assert.equal(l1SecondRun.distinctEvidenceCount, 2);
+
+    // 4. State Capsule includes run ledger + active lesson + resume prompt
+    const capOut = path.join(store, "capsule.md");
+    const cap = JSON.parse(
+      runCli(["capsule", "--project", proj, "--out", capOut, "--decisions", "Use clipped oracle", "--risks", "Watch 25-turn cap", "--cwd", repo], env).stdout,
+    );
+    assert.equal(cap.ok, true);
+    assert.equal(cap.lessonsIncluded, 1);
+    const capText = readFileSync(capOut, "utf8");
+    assert.match(capText, /Check SDK headers first/);
+    assert.match(capText, /Resume in Fresh Thread/);
+    assert.ok(cap.estTokens < 1500);
+
+    // Retire lesson and confirm excluded from active list
+    runCli(["lesson", "retire", "--id", l1.lessonId, "--reason", "fixed upstream"], env);
+    const lList = JSON.parse(runCli(["lesson", "list", "--project", proj, "--format", "json"], env).stdout);
+    assert.equal(lList.count, 0);
+
+    // 5. Stats with Wilson 95% CI + insufficient n flag (and separates write quality from step0_stop)
+    runCli(["record", "--mode", "build", "--outcome", "step0_stop", "--project", proj, "--cwd", repo], env);
+    const st = JSON.parse(runCli(["stats", "--project", proj, "--format", "json"], env).stdout);
+    assert.equal(st.ok, true);
+    assert.equal(st.overall.writeBuilds, 1);
+    assert.equal(st.overall.writeQualityCI.ratePct, 100);
+    assert.equal(st.overall.writeQualityCI.sufficient, false); // n=1 < 10
+    assert.equal(st.overall.step0SpecCatches, 1);
+
+    // 6. Replay paired A/B set
+    const headSha = runGit(["rev-parse", "HEAD"], repo).trim();
+    runCli(["replay", "init", "--set", "core"], env);
+    runCli(["replay", "add", "--set", "core", "--id", "t1", "--repo", repo, "--base", headSha, "--oracle", "node src/oracle.test.js", "--kind", "bug"], env);
+    runCli(["replay", "record", "--set", "core", "--id", "t1", "--variant", "inline", "--passed", "true", "--driver-tokens", "500000"], env);
+    runCli(["replay", "record", "--set", "core", "--id", "t1", "--variant", "surg-v2", "--passed", "true", "--driver-tokens", "40000", "--worker-tokens", "120000"], env);
+    const cmp = JSON.parse(runCli(["replay", "compare", "--set", "core", "--format", "json"], env).stdout);
+    assert.equal(cmp.summary.inline.medianDriverTokens, 500000);
+    assert.equal(cmp.summary["surg-v2"].medianDriverTokens, 40000);
+
+    // 7. Rework check ignores the initial landing commit, and catches a subsequent rework commit
+    runGit(["add", "src/app.js"], repo);
+    runGit(["commit", "-q", "-m", "accept run"], repo);
+    const rwClean = JSON.parse(runCli(["rework", "--cwd", repo, "--days", "14"], env).stdout);
+    assert.equal(rwClean.checkedCount, 1);
+    assert.equal(rwClean.reworkedCount, 0); // landing commit is NOT rework!
+    const laterDate = new Date(Date.now() + 120_000).toISOString();
+    writeFileSync(path.join(repo, "src", "app.js"), "export function add(a, b) {\n  return Number(a) + Number(b);\n}\n", "utf8");
+    runGit(["add", "src/app.js"], repo);
+    spawnSync("git", ["commit", "-q", "-m", "rework fix"], {
+      cwd: repo,
+      encoding: "utf8",
+      windowsHide: true,
+      env: { ...process.env, GIT_AUTHOR_DATE: laterDate, GIT_COMMITTER_DATE: laterDate },
+    });
+    const rw = JSON.parse(runCli(["rework", "--cwd", repo, "--days", "14", "--record"], env).stdout);
+    assert.equal(rw.ok, true);
+    assert.equal(rw.checkedCount, 1);
+    assert.equal(rw.reworkedCount, 1);
+  });
+
+  it("supports budget-capped recon, Wilson-gated advise (abstains at n<10, promotes at n>=15 clean), and evolve digest", () => {
+    const store = makeTmp("surg-store-v2c-");
+    const repo = initGitRepo();
+    const env = { SURG_DATA_DIR: store, SURG_HOST_SLUG: "v2box" };
+    const proj = path.basename(repo);
+
+    runCli(["lesson", "add", "--project", proj, "--rule", "Pre-check exports", "--run", "run_r1", "--check", "rg export"], env);
+    const recText = runCli(["recon", "--cwd", repo], env).stdout;
+    assert.ok(recText.split(/\r?\n/).length <= 36);
+    assert.match(recText, /Pre-check exports/);
+
+    // At n=3 (<10), advise MUST abstain from routing downshifts
+    for (let i = 0; i < 3; i++) {
+      runCli(["record", "--mode", "build", "--outcome", "accepted", "--worker", "codex/gpt-6.2-sol@medium", "--project", proj, "--cwd", repo], env);
+    }
+    const advSmall = JSON.parse(runCli(["advise", "--project", proj, "--format", "json"], env).stdout);
+    assert.equal(advSmall.routingConfidence, "insufficient_n");
+
+    // Add 15 more clean passes (total n=18, Wilson 95% LCB = 82.4% >= 80%) -> advise promotes arm!
+    for (let i = 0; i < 15; i++) {
+      runCli(["record", "--mode", "build", "--outcome", "accepted", "--worker", "codex/gpt-6.2-sol@medium", "--project", proj, "--cwd", repo], env);
+    }
+    const advReady = JSON.parse(runCli(["advise", "--project", proj, "--format", "json"], env).stdout);
+    assert.equal(advReady.routingConfidence, "statistical_wilson_95");
+    assert.equal(advReady.workerArms[0].verdict, "proven_safe");
+
+    // Evolve digest succeeds and surfaces version cohort + proposals
+    const ev = JSON.parse(runCli(["evolve", "--format", "json"], env).stdout);
+    assert.equal(ev.ok, true);
+    assert.ok(ev.versions.length >= 1);
+    assert.ok(ev.proposals.length >= 1);
   });
 });

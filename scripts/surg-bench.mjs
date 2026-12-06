@@ -36,17 +36,24 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const SCHEMA_VERSION = 3;
-const DEFAULT_SKILL_VERSION = "3.0.0";
+const DEFAULT_SKILL_VERSION = "3.1.0";
 const IS_WINDOWS = process.platform === "win32";
 const USER_CONFIG_PATH = path.join(os.homedir(), ".surg-config.json");
 const MAX_ACTIVE_LESSONS_PER_PROJECT = 10;
+const LESSON_STALE_DAYS = 45;
 
 const TEST_INFRA_RE =
-  /(^|\/)(conftest\.py|pytest\.ini|setup\.cfg|jest\.config\.[^/]+|vitest\.config\.[^/]+|playwright\.config\.[^/]+|cypress\.config\.[^/]+|package\.json|pyproject\.toml)$/i;
+  /(^|\/)(conftest\.py|pytest\.ini|setup\.cfg|jest\.config\.[^/]+|vitest\.config\.[^/]+|playwright\.config\.[^/]+|cypress\.config\.[^/]+|package\.json|pyproject\.toml|tsconfig\.json|CMakePresets\.json|\.github\/workflows\/[^/]+)$/i;
 
 const FORBIDDEN_RULES = [
-  { id: "test-skip", re: /\b(?:it|test|describe)\.(?:skip|only)\s*\(|\bpytest\.mark\.xfail\b|\bunittest\.skip\b/ },
-  { id: "ts-suppress", re: /@ts-(?:ignore|expect-error|nocheck)\b|eslint-disable(?:-next-line)?\b/ },
+  {
+    id: "test-skip",
+    re: /\b(?:it|test|describe)\.(?:skip|only)\s*\(|\b(?:xit|xtest|xdescribe)\s*\(|\btest\.fixme\s*\(|\bpytest\.mark\.(?:skip|skipif|xfail)\b|\bunittest\.skip\b|\b(?:GTEST_SKIP|QSKIP)\b|\bt\.Skip\s*\(|#\[ignore\]/,
+  },
+  {
+    id: "ts-suppress",
+    re: /@ts-(?:ignore|expect-error|nocheck)\b|eslint-disable(?:-next-line)?\b|#\s*(?:noqa|type:\s*ignore)\b|\bNOLINT(?:NEXTLINE)?\b|#pragma\s+warning\s*\(\s*disable/,
+  },
   { id: "sleep-hack", re: /\b(?:time\.sleep|asyncio\.sleep|Thread\.sleep)\s*\(|new\s+Promise\s*\([^)]*setTimeout\b/ },
   { id: "empty-catch", re: /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/ },
 ];
@@ -55,24 +62,25 @@ const BENCH_CALL_RE = /surg-bench\.mjs/i;
 const BENCH_GATE_RE = /surg-bench\.mjs["']?\s+(?:baseline|audit|oracle|capsule|recon)\b/i;
 const EXPLICIT_RUN_RE = /--run(?:=|\s+)(run_[A-Za-z0-9_]+)/;
 
-// Optional proxy weights normalized to Frontier = 1.0 (override in rates.json under "quota_weights").
+// Optional proxy weights normalized to Claude Opus 5.5 ($4/$20 = 1.0); override in rates.json under "quota_weights".
+// Incorporates Dec 2026 provider economics (e.g. Antigravity Carbon ~3x quota weight, Fable 5.2 = 2x Opus).
 // Always reported alongside primary per-pool token metrics, never as a substitute.
 const DEFAULT_QUOTA_WEIGHTS = {
+  "gemini-4-carbon": 3.0,
+  "claude-fable": 2.0,
+  "gpt-6.2-astra": 2.0,
+  "gpt-6-astra": 2.0,
   "claude-opus": 1.0,
-  "gemini-4-neon": 1.0,
-  "gpt-6.2-astra": 1.0,
-  "gpt-6-astra": 1.0,
   "gpt-6.1-terra": 1.0,
-  "claude-sonnet": 0.2,
-  "claude-fable": 0.2,
-  "gpt-6.2-sol": 0.2,
-  "gpt-6.1-sol": 0.2,
-  "gpt-6-sol": 0.2,
-  "gemini-4-carbon": 0.2,
-  "claude-haiku": 0.06,
-  "gemini-4-hydrogen": 0.06,
-  "gpt-6-luna": 0.06,
-  "gpt-5.6-luna": 0.06,
+  "gemini-4-neon": 0.75,
+  "claude-sonnet": 0.5,
+  "gpt-6.2-sol": 0.5,
+  "gpt-6.1-sol": 0.5,
+  "gpt-6-sol": 0.5,
+  "gemini-4-hydrogen": 0.38,
+  "claude-haiku": 0.025,
+  "gpt-6-luna": 0.025,
+  "gpt-5.6-luna": 0.025,
   "codex-auto-review": 0.1,
 };
 
@@ -248,11 +256,31 @@ function loadRates(store) {
 function computeQuotaFeuProxy(turn, quotaWeights = DEFAULT_QUOTA_WEIGHTS) {
   const w = matchModelRate(turn.model, quotaWeights);
   if (typeof w !== "number" || !Number.isFinite(w)) return null;
+  const m = String(turn.model || "").toLowerCase();
+  const cacheReadMult = m.includes("fable") ? 0.025 : m.includes("haiku") || m.includes("luna") ? 0.1 : 0.05;
+  const cw5m = turn.cache_write_5m_tokens || 0;
+  const cw1h = turn.cache_write_1h_tokens || 0;
+  const cwRem = Math.max(0, (turn.cache_write_tokens || 0) - cw5m - cw1h);
+  // Gemini 4 implicit caching and Codex subscriptions carry no cache-write surcharge
+  const noWriteSurcharge = turn.harness === "codex" || turn.harness === "antigravity" || m.includes("gemini");
+  const cacheWriteWeighted = noWriteSurcharge
+    ? (turn.cache_write_tokens || 0) * 1.0
+    : (cw5m + cwRem) * 1.25 + cw1h * 2.0;
+
+  const ctxTok = (turn.input_tokens || 0) + (turn.cache_read_tokens || 0) + (turn.cache_write_tokens || 0);
+  let inCliff = 1.0;
+  let outCliff = 1.0;
+  if (/gpt-6\.2|gpt-6-(?:astra|sol)/.test(m) && ctxTok > 272_000) {
+    inCliff = 2.0;
+    outCliff = 1.5;
+  } else if (m.includes("haiku") && ctxTok > 100_000) {
+    inCliff = 5.0;
+    outCliff = 5.0;
+  }
+
   const weightedTok =
-    (turn.input_tokens || 0) * 1.0 +
-    (turn.cache_read_tokens || 0) * 0.1 +
-    (turn.cache_write_tokens || 0) * 1.25 +
-    (turn.output_tokens || 0) * 5.0;
+    ((turn.input_tokens || 0) * 1.0 + (turn.cache_read_tokens || 0) * cacheReadMult + cacheWriteWeighted) * inCliff +
+    (turn.output_tokens || 0) * 5.0 * outCliff;
   return Math.round(weightedTok * w * 100) / 100;
 }
 
@@ -1910,6 +1938,21 @@ function cmdBaseline(flags) {
   });
   const oracleFiles = parseCsv(flags.oracle).map((p) => normRelPath(p, repo.repoRoot, cwd));
 
+  const requiredPaths = parseCsv(flags.require);
+  const missingRequired = [];
+  for (const p of requiredPaths) {
+    const abs = path.isAbsolute(p) ? p : path.resolve(repo.repoRoot, p);
+    if (!existsSync(abs)) missingRequired.push(p);
+  }
+  if (missingRequired.length > 0) {
+    return {
+      ok: false,
+      reason: "preflight_missing_paths",
+      missingPaths: missingRequired,
+      recommendation: "verify_sdk_or_target_paths_before_dispatch",
+    };
+  }
+
   const oracleHashes = {};
   const missingOracles = [];
   for (const rel of oracleFiles) {
@@ -3337,18 +3380,18 @@ function buildDiagnostics(overall, usage, byWorker, byTaskKind) {
       message: `Overhead is ${usage.benchOverheadTokenPct}% gross (${usage.gateOverheadTokenPct}% safety gates [${usage.overhead.gateTurns}t], ${usage.telemetryOverheadTokenPct}% telemetry [${usage.overhead.telemetryTurns}t]) — zero-pollution target met.`,
     });
   }
-  if (usage.net.turns >= 20 && usage.avgCtxK != null && usage.avgCtxK > 120) {
+  if (usage.net.turns >= 20 && usage.avgCtxK != null && usage.avgCtxK > 85) {
     notes.push({
       severity: "warn",
       code: "high-avg-context",
-      message: `Average context per turn is ${usage.avgCtxK}k (peak ${usage.peakCtxK}k). Use 'surg-bench.mjs capsule' at verified batch boundaries (>30 Driver turns or >100k ctx) to cut quadratic input burn.`,
+      message: `Average context per turn is ${usage.avgCtxK}k (peak ${usage.peakCtxK}k). Use 'surg-bench.mjs capsule' at verified batch boundaries (>25 Driver turns or >85k ctx) to cut quadratic input burn.`,
     });
   }
-  if (usage.net.turns >= 20 && usage.cacheReadPct != null && usage.cacheReadPct < 50) {
+  if (usage.net.turns >= 20 && usage.cacheReadPct != null && usage.cacheReadPct < 70) {
     notes.push({
       severity: "warn",
       code: "low-cache-hit-rate",
-      message: `Overall prompt cache-read share is ${usage.cacheReadPct}% (n=${usage.net.turns} turns). Check for frequent cold spawns or unstable prompt prefixes.`,
+      message: `Overall prompt cache-read share is ${usage.cacheReadPct}% (n=${usage.net.turns} turns, target >=70%). Check for mid-thread effort flips, unstable Token-0 prefixes, or >5m build stalls.`,
     });
   }
   const inlineShare = pct(overall.byMode.inline || 0, overall.total);
@@ -3888,9 +3931,9 @@ function cmdAdvise(flags) {
   const proj = flags.project || null;
   const activeLessons = proj
     ? db
-        .prepare("SELECT lesson_id, rule, check_cmd, evidence_runs_json FROM lessons WHERE LOWER(project) IN (LOWER(?), 'global') AND status = 'active' ORDER BY updated_at DESC LIMIT 10")
+        .prepare("SELECT lesson_id, rule, check_cmd, evidence_runs_json, updated_at FROM lessons WHERE LOWER(project) IN (LOWER(?), 'global') AND status = 'active' ORDER BY updated_at DESC LIMIT 10")
         .all(proj)
-    : db.prepare("SELECT lesson_id, project, rule, check_cmd, evidence_runs_json FROM lessons WHERE status = 'active' ORDER BY updated_at DESC LIMIT 10").all();
+    : db.prepare("SELECT lesson_id, project, rule, check_cmd, evidence_runs_json, updated_at FROM lessons WHERE status = 'active' ORDER BY updated_at DESC LIMIT 10").all();
   db.close();
 
   const recommendations = [];
@@ -3945,13 +3988,27 @@ function cmdAdvise(flags) {
     });
   }
 
-  // 2. Context hygiene advice (turn-level n is large right away!)
+  // 2. Context hygiene, cache-thrash & provider cliff advice (turn-level n is large right away!)
   for (const [harness, u] of Object.entries(r.usageByHarness)) {
-    if (u.net.turns >= 20 && u.avgCtxK != null && u.avgCtxK > 100) {
+    if (u.net.turns >= 20 && u.avgCtxK != null && u.avgCtxK > 85) {
       recommendations.push({
         category: "context_hygiene",
         confidence: "high",
-        action: `${harness} pool averages ${u.avgCtxK}k ctx/turn (peak ${u.peakCtxK}k across ${u.net.turns} turns). Trigger 'surg-bench.mjs capsule' at verified batch boundaries or >30 Driver turns to reclaim 4x-7x quota.`,
+        action: `${harness} pool averages ${u.avgCtxK}k ctx/turn (peak ${u.peakCtxK}k across ${u.net.turns} turns). Trigger 'surg-bench.mjs capsule' at verified batch boundaries (>25 Driver turns or >85k ctx) to stay below Context Rot & cliffs.`,
+      });
+    }
+    if (u.net.turns >= 10 && u.cacheReadPct != null && u.cacheReadPct < 70) {
+      recommendations.push({
+        category: "cache_hygiene",
+        confidence: "high",
+        action: `${harness} cache-read share is ${u.cacheReadPct}% (<70% target across ${u.net.turns} turns). Freeze Token-0 prefixes, avoid mid-thread effort/model flips, and watch Anthropic 5m request-start TTL during long builds.`,
+      });
+    }
+    if (harness === "codex" && u.peakCtxK != null && u.peakCtxK >= 250) {
+      recommendations.push({
+        category: "pricing_cliff",
+        confidence: "high",
+        action: `Codex peaked at ${u.peakCtxK}k ctx (near/past OpenAI's 272k 2x input / 1.5x output cliff). Rotate Codex workers via State Capsule at <=75k.`,
       });
     }
     if (u.rateLimitPrimaryMaxPct != null && u.rateLimitPrimaryMaxPct >= 70) {
@@ -3961,6 +4018,31 @@ function cmdAdvise(flags) {
         action: `${harness} 5h quota hit ${u.rateLimitPrimaryMaxPct}% peak (7d=${u.rateLimitSecondaryMaxPct ?? "—"}%). Route next worker batch to an alternate provider pool.`,
       });
     }
+  }
+
+  // 2b. Antigravity Carbon 3x quota-weight guardrail
+  const agyTotalFeu = r.usageByHarness.antigravity?.net?.quotaFeuProxy || 0;
+  const agyCarbonFeu = Object.entries(r.usageByModel || {})
+    .filter(([k]) => /^antigravity\/.*carbon/i.test(k))
+    .reduce((sum, [, s]) => sum + (s.net?.quotaFeuProxy || 0), 0);
+  if (agyTotalFeu > 0 && agyCarbonFeu / agyTotalFeu > 0.1) {
+    const sharePct = Math.round((agyCarbonFeu / agyTotalFeu) * 1000) / 10;
+    recommendations.push({
+      category: "quota_balance",
+      confidence: "high",
+      action: `Gemini 4 Carbon accounts for ${sharePct}% of Antigravity quota-weighted FEU (~3x quota weight). Shift Antigravity traffic to Neon/Hydrogen (1x) and route frontier work to Opus 5.5 or GPT-6.2 Astra.`,
+    });
+  }
+
+  // 2c. 45-day stale playbook rot check (ACE rot-sweep)
+  const staleCutoffMs = Date.now() - LESSON_STALE_DAYS * 86_400_000;
+  const staleLessons = activeLessons.filter((l) => l.updated_at && Date.parse(l.updated_at) < staleCutoffMs);
+  if (staleLessons.length > 0) {
+    recommendations.push({
+      category: "playbook_hygiene",
+      confidence: "high",
+      action: `${staleLessons.length} active lesson(s) untouched >${LESSON_STALE_DAYS}d (${staleLessons.map((l) => l.lesson_id).join(", ")}). Re-verify or retire with 'lesson retire' to prevent playbook rot.`,
+    });
   }
 
   // 3. Provider drop resilience advice
@@ -4022,12 +4104,45 @@ function cmdEvolve(flags) {
   }));
 
   const proposals = [];
-  if (r.usage.avgCtxK != null && r.usage.avgCtxK > 100) {
+  if (r.usage.avgCtxK != null && r.usage.avgCtxK > 85) {
     proposals.push({
       id: "prop-capsule-cadence",
       priority: "P0",
       evidence: `Mean context across ${r.usage.net.turns} net turns is ${r.usage.avgCtxK}k (peak ${r.usage.peakCtxK}k).`,
-      action: "Enforce State Capsule handoffs at verified batch boundaries (>30 Driver turns or >100k ctx) and keep oracle outputs clipped via 'surg-bench.mjs oracle'.",
+      action: "Enforce State Capsule handoffs at verified batch boundaries (>25 Driver turns or >85k ctx) and keep oracle outputs clipped via 'surg-bench.mjs oracle'.",
+      safeToAutoApply: false,
+    });
+  }
+  if (r.usageByHarness.codex?.peakCtxK != null && r.usageByHarness.codex.peakCtxK >= 250) {
+    proposals.push({
+      id: "prop-cliff-272k",
+      priority: "P0",
+      evidence: `Codex peaked at ${r.usageByHarness.codex.peakCtxK}k ctx (OpenAI 272k cliff doubles input/cache and 1.5x output).`,
+      action: "Cap Codex worker segments at <=75k via State Capsules and 25-turn soft cap.",
+      safeToAutoApply: false,
+    });
+  }
+  const agyTotalFeuEv = r.usageByHarness.antigravity?.net?.quotaFeuProxy || 0;
+  const agyCarbonFeuEv = Object.entries(r.usageByModel || {})
+    .filter(([k]) => /^antigravity\/.*carbon/i.test(k))
+    .reduce((sum, [, s]) => sum + (s.net?.quotaFeuProxy || 0), 0);
+  if (agyTotalFeuEv > 0 && agyCarbonFeuEv / agyTotalFeuEv > 0.1) {
+    proposals.push({
+      id: "prop-carbon-quota",
+      priority: "P1",
+      evidence: `Gemini 4 Carbon consumed ${Math.round((agyCarbonFeuEv / agyTotalFeuEv) * 1000) / 10}% of Antigravity quota-weighted FEU (~3x quota weight).`,
+      action: "Prefer Gemini 4 Neon/Hydrogen (1x) on Antigravity and keep frontier work on Claude Opus 5.5 or GPT-6.2 Astra.",
+      safeToAutoApply: false,
+    });
+  }
+  const staleCutoffEvMs = Date.now() - LESSON_STALE_DAYS * 86_400_000;
+  const staleLessonsEv = lessons.filter((l) => l.updated_at && Date.parse(l.updated_at) < staleCutoffEvMs);
+  if (staleLessonsEv.length > 0) {
+    proposals.push({
+      id: "prop-stale-lessons",
+      priority: "P1",
+      evidence: `${staleLessonsEv.length} active lesson(s) older than ${LESSON_STALE_DAYS} days (${staleLessonsEv.map((l) => l.lesson_id).join(", ")}).`,
+      action: "Re-verify or retire stale lessons ('surg-bench.mjs lesson retire --id <id>') to prevent playbook rot.",
       safeToAutoApply: false,
     });
   }

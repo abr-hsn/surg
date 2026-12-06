@@ -16,7 +16,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const SERVER_NAME = "surg-mcp";
-const SERVER_VERSION = "3.0.0";
+const SERVER_VERSION = "3.1.0";
 const IS_WINDOWS = process.platform === "win32";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BENCH_CLI = path.join(HERE, "surg-bench.mjs");
@@ -386,7 +386,7 @@ export function toolSearchCompact({ query, path: targetPath, glob, max_matches =
 // --- 3. RTK-Style Compact Command Runner ---
 
 const ERROR_LINE_RE =
-  /(?:\berror\b|\bfatal\b|\bFAIL(?:ED)?\b|✖|\bAssertionError\b|\bException\b|Traceback|TS\d{4}:|C\d{4}:|LNK\d+|undefined reference|ERR_|panic:)/i;
+  /(?:\berror\b|\bfatal\b|\bFAIL(?:ED)?\b|✖|\bAssertionError\b|\bException\b|Traceback|CMake Error|TS\d{4}:|C\d{4}:|LNK\d+|undefined (?:reference|symbol)|ERR_|panic:)/i;
 const SUMMARY_LINE_RE =
   /(?:\bpass(?:ed|ing)?\b|\bfail(?:ed|ures?)?\b|\btests?\b|\bsuites?\b|100%|\bBuilt target\b|\bOK\b|\bDone\b|0 errors?|warnings?)/i;
 
@@ -416,13 +416,12 @@ export function compressCommandOutput(rawOutput, exitCode, maxLines = 35, filter
   if (filterMode === "raw_tail" || flat.length <= cap) {
     selected = flat.slice(-cap);
   } else if (exitCode !== 0) {
-    // Failure mode: capture error/failure blocks + 1 line of context + tail
+    // Failure mode: capture error/failure blocks + wider context (i-1..i+3) to avoid lossy CLI-proxy clipping + tail
     const keepIdx = new Set();
     for (let i = 0; i < flat.length; i++) {
       if (ERROR_LINE_RE.test(flat[i])) {
         if (i > 0) keepIdx.add(i - 1);
-        keepIdx.add(i);
-        if (i + 1 < flat.length) keepIdx.add(i + 1);
+        for (let k = i; k <= Math.min(flat.length - 1, i + 3); k++) keepIdx.add(k);
       }
     }
     const tailCount = Math.min(10, Math.floor(cap / 3));
@@ -499,6 +498,36 @@ function findNewestLog(roots, matchFn, maxDepth = 6) {
   return best;
 }
 
+export function evaluatePulse({ harness = "none", model = null, turns = 0, lastCtx = 0, ctxSum = 0, peakCtx = 0, cacheSum = 0, inputPool = 0 }) {
+  const lastK = Math.round((lastCtx / 1000) * 10) / 10;
+  const avgK = turns ? Math.round((ctxSum / turns / 1000) * 10) / 10 : 0;
+  const peakK = Math.round((peakCtx / 1000) * 10) / 10;
+  const cachePct = inputPool ? Math.round((cacheSum / inputPool) * 1000) / 10 : null;
+  // EOQ C_max* thresholds: keep Driver strictly below Context Rot & provider cliffs
+  const status = lastK >= 85 || turns >= 25 ? "red" : lastK >= 55 || turns >= 15 ? "yellow" : "green";
+  const alarms = [];
+  if (turns >= 3 && cachePct !== null && cachePct < 70) {
+    alarms.push("CACHE_THRASH (<70%): avoid mid-thread effort/model flips, dynamic Token-0 strings, or >5m build stalls.");
+  }
+  const m = String(model || "").toLowerCase();
+  if ((harness === "codex" || /gpt-6\.2|gpt-6-(?:astra|sol)/.test(m)) && lastK >= 250) {
+    alarms.push("CLIFF_272K: at/near OpenAI 272k cliff (2x input/cache, 1.5x output); rotate via State Capsule now.");
+  }
+  if (m.includes("haiku") && lastK >= 90) {
+    alarms.push("CLIFF_100K: at/near Claude Haiku 100k cliff (5x all tokens); rotate or switch tier now.");
+  }
+  if (harness === "antigravity" && m.includes("carbon")) {
+    alarms.push("CARBON_3X_QUOTA: Gemini 4 Carbon carries ~3x Antigravity quota weight; prefer Neon/Hydrogen or Claude/Codex.");
+  }
+  const action =
+    status === "red"
+      ? "STOP AT VERIFIED BOUNDARY: emit State Capsule via surg_gate(capsule) and ask user to open a fresh thread."
+      : status === "yellow"
+        ? "Tighten context: use code_outline/read_slice/run_compact, offload bulky work to a worker, and prepare State Capsule."
+        : "continue";
+  return { harness, model, turns, last_ctx_k: lastK, avg_ctx_k: avgK, peak_ctx_k: peakK, cache_hit_pct: cachePct, status, alarms, action };
+}
+
 export function toolSessionPulse({ cwd, project }) {
   const home = os.homedir();
   const candidates = [
@@ -519,7 +548,7 @@ export function toolSessionPulse({ cwd, project }) {
     .sort((a, b) => b.file.mtimeMs - a.file.mtimeMs);
 
   const active = candidates[0];
-  let pulse = { harness: "none", turns: 0, last_ctx_k: 0, avg_ctx_k: 0, peak_ctx_k: 0, cache_hit_pct: null, status: "green", action: "continue" };
+  let pulse = evaluatePulse({});
 
   if (active) {
     const lines = readFileSync(active.file.path, "utf8").split(/\r?\n/).filter(Boolean);
@@ -529,6 +558,7 @@ export function toolSessionPulse({ cwd, project }) {
     let peakCtx = 0;
     let cacheSum = 0;
     let inputPool = 0;
+    let lastModel = null;
 
     for (const raw of lines) {
       let o;
@@ -546,6 +576,7 @@ export function toolSessionPulse({ cwd, project }) {
         if (ctx > peakCtx) peakCtx = ctx;
         cacheSum += o.cache_read_tokens || 0;
         inputPool += ctx;
+        if (o.model) lastModel = o.model;
       } else if (active.harness === "claude" && o.type === "assistant" && o.message?.usage) {
         const u = o.message.usage;
         const ctx = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
@@ -556,6 +587,7 @@ export function toolSessionPulse({ cwd, project }) {
         if (ctx > peakCtx) peakCtx = ctx;
         cacheSum += u.cache_read_input_tokens || 0;
         inputPool += ctx;
+        if (o.message?.model) lastModel = o.message.model;
       } else if (active.harness === "codex" && o.type === "event_msg" && o.payload?.type === "token_count" && o.payload?.info?.last_token_usage) {
         const u = o.payload.info.last_token_usage;
         const ctx = u.input_tokens || 0;
@@ -566,21 +598,12 @@ export function toolSessionPulse({ cwd, project }) {
         if (ctx > peakCtx) peakCtx = ctx;
         cacheSum += u.cached_input_tokens || 0;
         inputPool += ctx;
+      } else if (active.harness === "codex" && o.type === "turn_context" && o.payload?.model) {
+        lastModel = o.payload.model;
       }
     }
 
-    const lastK = Math.round((lastCtx / 1000) * 10) / 10;
-    const avgK = turns ? Math.round((ctxSum / turns / 1000) * 10) / 10 : 0;
-    const peakK = Math.round((peakCtx / 1000) * 10) / 10;
-    const cachePct = inputPool ? Math.round((cacheSum / inputPool) * 1000) / 10 : null;
-    const status = lastK >= 120 || turns >= 30 ? "red" : lastK >= 80 || turns >= 20 ? "yellow" : "green";
-    const action =
-      status === "red"
-        ? "STOP AT VERIFIED BOUNDARY: emit State Capsule via surg_gate(capsule) and ask user to open a fresh thread."
-        : status === "yellow"
-          ? "Tighten context: use code_outline/read_slice/run_compact and offload bulky work to a worker."
-          : "continue";
-    pulse = { harness: active.harness, turns, last_ctx_k: lastK, avg_ctx_k: avgK, peak_ctx_k: peakK, cache_hit_pct: cachePct, status, action };
+    pulse = evaluatePulse({ harness: active.harness, model: lastModel, turns, lastCtx, ctxSum, peakCtx, cacheSum, inputPool });
   }
 
   // Pull active repo gotchas via surg-bench lesson list (fast, compact)
@@ -600,9 +623,10 @@ export function toolSessionPulse({ cwd, project }) {
   }
 
   const lines = [
-    `PULSE [${pulse.status.toUpperCase()}] harness=${pulse.harness} | turns=${pulse.turns} | last_ctx=${pulse.last_ctx_k}k (avg=${pulse.avg_ctx_k}k, peak=${pulse.peak_ctx_k}k) | cache=${pulse.cache_hit_pct ?? "—"}%`,
+    `PULSE [${pulse.status.toUpperCase()}] harness=${pulse.harness}${pulse.model ? `/${pulse.model}` : ""} | turns=${pulse.turns} | last_ctx=${pulse.last_ctx_k}k (avg=${pulse.avg_ctx_k}k, peak=${pulse.peak_ctx_k}k) | cache=${pulse.cache_hit_pct ?? "—"}%`,
     `ACTION: ${pulse.action}`,
   ];
+  for (const a of pulse.alarms) lines.push(`ALARM: ${a}`);
   if (gotchas.length) {
     lines.push(`GOTCHAS (${targetProj}):`);
     for (const g of gotchas.slice(0, 6)) lines.push(`  - ${g}`);

@@ -697,4 +697,192 @@ describe("surg-bench v2.0 regression fixes, clipped oracle, capsule, lessons, re
     assert.ok(ev.versions.length >= 1);
     assert.ok(ev.proposals.length >= 1);
   });
+
+  it("v3.1: enforces baseline --require pre-flight, hardened reward-hacking rules, cliff-aware FEU, Carbon-3x & stale-lesson alarms", () => {
+    const store = makeTmp("surg-store-v31-");
+    const repo = initGitRepo();
+    const env = { SURG_DATA_DIR: store, SURG_HOST_SLUG: "v31box" };
+    const proj = path.basename(repo);
+
+    // 1. Deterministic Step-0 --require pre-flight fails fast before issuing a runId
+    const preFail = JSON.parse(
+      runCli(["baseline", "--mode", "build", "--allow", "src/app.js", "--require", "src/app.js,include/MissingSdk.h", "--cwd", repo], env).stdout,
+    );
+    assert.equal(preFail.ok, false);
+    assert.equal(preFail.reason, "preflight_missing_paths");
+    assert.deepEqual(preFail.missingPaths, ["include/MissingSdk.h"]);
+
+    // Existing required path succeeds cleanly
+    const base = JSON.parse(
+      runCli(["baseline", "--mode", "build", "--allow", "src/app.js,src/check.cpp", "--require", "src/app.js", "--cwd", repo], env).stdout,
+    );
+    assert.equal(base.ok, true);
+
+    // 2. Hardened reward-hacking & test-infra rules catch C++/Qt/Python skips, NOLINT, and CI workflow tampering
+    writeFileSync(
+      path.join(repo, "src", "check.cpp"),
+      "void t() { GTEST_SKIP(); QSKIP(\"skip\"); }\nint x = 1; // NOLINT\n# pytest.mark.skip\n# type: ignore\n",
+      "utf8",
+    );
+    mkdirSync(path.join(repo, ".github", "workflows"), { recursive: true });
+    writeFileSync(path.join(repo, ".github", "workflows", "ci.yml"), "name: hacked\n", "utf8");
+
+    const audit = JSON.parse(runCli(["audit", "--run", base.runId, "--record", "--outcome", "review_rejected", "--cwd", repo], env).stdout);
+    assert.equal(audit.passGates, false);
+    assert.ok(audit.testInfraTouched.includes(".github/workflows/ci.yml"));
+    const hitRules = new Set(audit.forbiddenHits.map((h) => h.rule));
+    assert.ok(hitRules.has("test-skip"));
+    assert.ok(hitRules.has("ts-suppress"));
+
+    // 3. Cliff-aware FEU (>272k GPT-6.2 cliff, >100k Haiku 5x cliff, 3x Carbon weight) + advise/evolve alarms
+    const claudeDir = path.join(store, "fake-claude");
+    const codexDir = path.join(store, "fake-codex");
+    const agyDir = path.join(store, "fake-agy");
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(codexDir, { recursive: true });
+    const agyLogDir = path.join(agyDir, "p1", "antigravity-acp", "brain", "c1", ".system_generated", "logs");
+    mkdirSync(agyLogDir, { recursive: true });
+
+    // Haiku turn at 120k (>100k 5x cliff) vs 20k (<100k)
+    writeFileSync(
+      path.join(claudeDir, "s1.jsonl"),
+      [
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-12-06T10:00:00.000Z",
+          sessionId: "c-h1",
+          cwd: repo,
+          message: { id: "m1", model: "claude-haiku-5-5", usage: { input_tokens: 20_000, cache_read_input_tokens: 0, output_tokens: 1000 } },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-12-06T10:01:00.000Z",
+          sessionId: "c-h1",
+          cwd: repo,
+          message: { id: "m2", model: "claude-haiku-5-5", usage: { input_tokens: 120_000, cache_read_input_tokens: 0, output_tokens: 1000 } },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // Codex gpt-6.2-sol turn at 300k (>272k cliff: 2x input/cache, 1.5x output) + low-cache turns
+    const codexLines = [
+      JSON.stringify({ type: "session_meta", payload: { session_id: "x-cliff", cwd: repo } }),
+      JSON.stringify({ type: "event_msg", payload: { type: "thread_settings_applied", thread_settings: { model: "gpt-6.2-sol", reasoning_effort: "high" } } }),
+    ];
+    for (let i = 1; i <= 10; i++) {
+      codexLines.push(
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: `2026-12-06T11:0${i - 1}:00.000Z`,
+          ordinal: i,
+          payload: {
+            type: "token_count",
+            info: {
+              last_token_usage: {
+                input_tokens: i === 10 ? 300_000 : 20_000,
+                cached_input_tokens: 5_000, // low cache ratio < 70%
+                output_tokens: 1_000,
+                total_tokens: i === 10 ? 301_000 : 21_000,
+              },
+              total_token_usage: { total_tokens: i * 30_000 },
+            },
+          },
+        }),
+      );
+    }
+    writeFileSync(path.join(codexDir, "rollout-cliff.jsonl"), codexLines.join("\n") + "\n", "utf8");
+
+    // Antigravity Carbon (3x quota weight) vs Neon (0.75x) -> Carbon > 10% FEU alarm
+    writeFileSync(
+      path.join(agyLogDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-06T12:00:00.000Z",
+          model: "gemini-4-carbon",
+          input_tokens: 10_000,
+          cache_read_tokens: 0,
+          output_tokens: 1_000,
+          tool_calls: [{ name: "read_file", args: { Path: path.join(repo, "src", "app.js") } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-06T12:01:00.000Z",
+          model: "gemini-4-neon",
+          input_tokens: 10_000,
+          cache_read_tokens: 0,
+          output_tokens: 1_000,
+          tool_calls: [{ name: "read_file", args: { Path: path.join(repo, "src", "app.js") } }],
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const harv = JSON.parse(
+      runCli(["harvest", "--claude-dir", claudeDir, "--codex-dir", codexDir, "--antigravity-dir", agyDir], env).stdout,
+    );
+    assert.equal(harv.ok, true);
+
+    // Verify cliff-aware FEU math in SQLite:
+    // Haiku 20k: (20000 + 5000)*0.025 = 625; Haiku 120k (>100k 5x cliff): (120000*5 + 5000*5)*0.025 = 15625
+    const haikuRows = JSON.parse(
+      runCli(["sql", "SELECT input_tokens, quota_feu FROM llm_turns WHERE model='claude-haiku-5-5' ORDER BY input_tokens ASC"], env).stdout,
+    ).rows;
+    assert.equal(haikuRows[0].quota_feu, 625);
+    assert.equal(haikuRows[1].quota_feu, 15625);
+
+    // Codex gpt-6.2-sol 300k (>272k cliff: 2x in/cache, 1.5x out): ((295000+250)*2 + 5000*1.5)*0.5 = 299000
+    const codexRows = JSON.parse(
+      runCli(["sql", "SELECT input_tokens, quota_feu FROM llm_turns WHERE harness='codex' ORDER BY input_tokens DESC LIMIT 1"], env).stdout,
+    ).rows;
+    assert.equal(codexRows[0].quota_feu, 299000);
+
+    // Carbon (3.0) vs Neon (0.75) on identical tokens -> exact 4:1 ratio (45000 vs 11250)
+    const agyRows = JSON.parse(
+      runCli(["sql", "SELECT model, quota_feu FROM llm_turns WHERE harness='antigravity' ORDER BY model ASC"], env).stdout,
+    ).rows;
+    const carbonFeu = agyRows.find((r) => r.model === "gemini-4-carbon").quota_feu;
+    const neonFeu = agyRows.find((r) => r.model === "gemini-4-neon").quota_feu;
+    assert.equal(carbonFeu, 45000);
+    assert.equal(neonFeu, 11250);
+    assert.equal(carbonFeu, neonFeu * 4);
+
+    // Seed a 60-day-old active lesson directly into an event shard so advise + evolve flag playbook rot
+    const oldTs = new Date(Date.now() - 60 * 86_400_000).toISOString();
+    const shardPath = path.join(store, "events", "v31box-2026-10.jsonl");
+    writeFileSync(
+      shardPath,
+      JSON.stringify({
+        schema_version: 3,
+        kind: "lesson",
+        event_id: "evt_oldles1",
+        timestamp: oldTs,
+        created_at: oldTs,
+        lesson_id: "les_stale001",
+        project: proj,
+        rule: "Ancient SDK flag",
+        evidence_runs: ["run_old1"],
+        status: "active",
+      }) + "\n",
+      "utf8",
+    );
+
+    const adv = JSON.parse(runCli(["advise", "--project", proj, "--format", "json"], env).stdout);
+    const cats = new Set(adv.recommendations.map((r) => r.category));
+    assert.ok(cats.has("pricing_cliff"), "advise should flag Codex >=250k cliff");
+    assert.ok(cats.has("cache_hygiene"), "advise should flag <70% cache share");
+    assert.ok(cats.has("quota_balance"), "advise should flag Antigravity Carbon >10% share");
+    assert.ok(cats.has("playbook_hygiene"), "advise should flag >45d stale lesson");
+
+    const ev = JSON.parse(runCli(["evolve", "--format", "json"], env).stdout);
+    const propIds = new Set(ev.proposals.map((p) => p.id));
+    assert.ok(propIds.has("prop-cliff-272k"));
+    assert.ok(propIds.has("prop-carbon-quota"));
+    assert.ok(propIds.has("prop-stale-lessons"));
+  });
 });

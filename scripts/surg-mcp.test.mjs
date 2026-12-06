@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   compressCommandOutput,
+  evaluatePulse,
   toolCodeOutline,
   toolReadSlice,
   toolRunCompact,
@@ -91,10 +92,13 @@ describe("surg-mcp token-compression tools", () => {
       ...Array.from({ length: 100 }, (_, i) => `ok test_${i}`),
       "src/app.ts:42:5 - error TS2322: Type 'string' is not assignable to type 'number'.",
       "  const x: number = 'bad';",
+      "  note: expected numeric handle",
+      "  candidate: int handle(int)",
       ...Array.from({ length: 50 }, () => "trailing noise"),
     ].join("\n");
     const cFail = compressCommandOutput(noisyFail, 1, 15, "auto");
     assert.ok(cFail.lines.some((l) => l.includes("TS2322")));
+    assert.ok(cFail.lines.some((l) => l.includes("candidate: int handle(int)")));
 
     const runRes = toolRunCompact({ command: 'node -e "for(let i=0;i<80;i++) console.log(i); console.log(\'OK\')"', max_lines: 10 });
     assert.equal(runRes.isError, false);
@@ -135,5 +139,27 @@ describe("surg-mcp token-compression tools", () => {
     assert.equal(responses[1].result.tools.length, 6);
     assert.equal(responses[2].result.isError, false);
     assert.match(responses[2].result.content[0].text, /OUTLINE/);
+  });
+
+  it("enforces v3.1 EOQ session_pulse thresholds, cache-thrash, pricing-cliff, and Carbon-3x alarms", () => {
+    const g = evaluatePulse({ harness: "claude", model: "claude-opus-5-5", turns: 8, lastCtx: 42_000, ctxSum: 280_000, peakCtx: 42_000, cacheSum: 250_000, inputPool: 280_000 });
+    assert.equal(g.status, "green");
+    assert.equal(g.alarms.length, 0);
+
+    const y = evaluatePulse({ harness: "claude", model: "claude-opus-5-5", turns: 16, lastCtx: 60_000, ctxSum: 700_000, peakCtx: 60_000, cacheSum: 350_000, inputPool: 700_000 });
+    assert.equal(y.status, "yellow");
+    assert.ok(y.alarms.some((a) => a.includes("CACHE_THRASH")));
+
+    const rCodex = evaluatePulse({ harness: "codex", model: "gpt-6.2-sol", turns: 12, lastCtx: 260_000, ctxSum: 1_500_000, peakCtx: 260_000, cacheSum: 1_300_000, inputPool: 1_500_000 });
+    assert.equal(rCodex.status, "red");
+    assert.ok(rCodex.alarms.some((a) => a.includes("CLIFF_272K")));
+
+    const rHaiku = evaluatePulse({ harness: "claude", model: "claude-haiku-5-5", turns: 6, lastCtx: 95_000, ctxSum: 400_000, peakCtx: 95_000, cacheSum: 360_000, inputPool: 400_000 });
+    assert.equal(rHaiku.status, "red");
+    assert.ok(rHaiku.alarms.some((a) => a.includes("CLIFF_100K")));
+
+    const rCarbon = evaluatePulse({ harness: "antigravity", model: "gemini-4-carbon", turns: 5, lastCtx: 40_000, ctxSum: 180_000, peakCtx: 40_000, cacheSum: 160_000, inputPool: 180_000 });
+    assert.equal(rCarbon.status, "green");
+    assert.ok(rCarbon.alarms.some((a) => a.includes("CARBON_3X_QUOTA")));
   });
 });

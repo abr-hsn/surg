@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 
 const CLI = fileURLToPath(new URL("./surg-bench.mjs", import.meta.url));
 const tmpDirs = [];
@@ -884,5 +885,117 @@ describe("surg-bench v2.0 regression fixes, clipped oracle, capsule, lessons, re
     assert.ok(propIds.has("prop-cliff-272k"));
     assert.ok(propIds.has("prop-carbon-quota"));
     assert.ok(propIds.has("prop-stale-lessons"));
+  });
+
+  it("supports v3.2 capsule --latest resume pointer, 1-command maintain digest, and safe gzip cold archive", () => {
+    const store = makeTmp("surg-store-v32-");
+    const driveDir = makeTmp("surg-drive-v32-");
+    const repo = initGitRepo();
+    const env = { SURG_DATA_DIR: store, SURG_HOST_SLUG: "v32box" };
+    const proj = path.basename(repo);
+
+    // 1. Capsule writes both timestamped path AND stable latestPath; --latest reads it back
+    const cap = JSON.parse(
+      runCli(["capsule", "--cwd", repo, "--project", proj, "--decisions", "Use Ready/Idle rotation", "--next", "Verify v3.2"], env).stdout,
+    );
+    assert.equal(cap.ok, true);
+    assert.ok(cap.latestPath && existsSync(cap.latestPath));
+    const latestJson = JSON.parse(runCli(["capsule", "--latest", "--cwd", repo, "--project", proj], env).stdout);
+    assert.equal(latestJson.ok, true);
+    assert.match(latestJson.content, /Use Ready\/Idle rotation/);
+    assert.match(latestJson.content, /\/surg resume/);
+    const latestText = runCli(["capsule", "--latest", "--format", "text", "--cwd", repo, "--project", proj], env).stdout;
+    assert.match(latestText, /Verify v3\.2/);
+    rmSync(cap.outPath, { force: true });
+    rmSync(cap.latestPath, { force: true });
+
+    // 2. Seed old 2025 monthly shards + current 2026 shard
+    mkdirSync(path.join(store, "events"), { recursive: true });
+    const oldShard1 = path.join(store, "events", "v32box-2025-11.jsonl");
+    const oldShard2 = path.join(store, "events", "v32box-2025-12.jsonl");
+    const curShard = path.join(store, "events", "v32box-2026-12.jsonl");
+    writeFileSync(
+      oldShard1,
+      JSON.stringify({
+        schema_version: 3,
+        kind: "llm_turn",
+        event_id: "evt_arch1",
+        timestamp: "2025-11-15T10:00:00.000Z",
+        harness: "claude",
+        model: "claude-sonnet-5-5",
+        input_tokens: 10_000,
+        cache_read_tokens: 40_000,
+        cache_write_tokens: 0,
+        output_tokens: 1_000,
+        total_tokens: 51_000,
+        quota_feu: 8_500,
+        is_bench_overhead: 0,
+      }) + "\n",
+      "utf8",
+    );
+    writeFileSync(
+      oldShard2,
+      JSON.stringify({
+        schema_version: 3,
+        kind: "task",
+        event_id: "evt_arch2",
+        run_id: "run_arch2",
+        timestamp: "2025-12-10T10:00:00.000Z",
+        project: proj,
+        mode: "build",
+        outcome: "accepted",
+      }) + "\n",
+      "utf8",
+    );
+    writeFileSync(
+      curShard,
+      JSON.stringify({
+        schema_version: 3,
+        kind: "task",
+        event_id: "evt_cur1",
+        run_id: "run_cur1",
+        timestamp: "2026-12-06T10:00:00.000Z",
+        project: proj,
+        mode: "build",
+        outcome: "accepted",
+      }) + "\n",
+      "utf8",
+    );
+
+    // Non-destructive archive first (default): keeps original shards, writes .jsonl.gz + .sha256 + compact GitHub summary
+    const archSafe = JSON.parse(runCli(["archive", "--before", "2026-01", "--drive-dir", driveDir], env).stdout);
+    assert.equal(archSafe.ok, true);
+    assert.equal(archSafe.archivedYears.length, 1);
+    assert.equal(archSafe.prunedShards.length, 0);
+    assert.ok(existsSync(oldShard1) && existsSync(oldShard2));
+    const gzPath = archSafe.archivedYears[0].archivePath;
+    assert.ok(existsSync(gzPath));
+    assert.ok(existsSync(path.join(driveDir, "surg-telemetry-2025.sha256")));
+    const unpacked = gunzipSync(readFileSync(gzPath)).toString("utf8");
+    assert.match(unpacked, /evt_arch1/);
+    assert.match(unpacked, /evt_arch2/);
+    const rollup = JSON.parse(readFileSync(archSafe.archivedYears[0].summaryPath, "utf8"));
+    assert.equal(rollup.year, "2025");
+    assert.equal(rollup.acceptedCount, 1);
+    assert.equal(rollup.usageByHarness.claude.turns, 1);
+
+    // 3. One-command maintain (with --no-harvest to isolate local fixtures + --archive-before + --prune)
+    const maint = JSON.parse(
+      runCli(
+        ["maintain", "--cwd", repo, "--no-harvest", "--archive-before", "2026-01", "--drive-dir", driveDir, "--prune", "--format", "json"],
+        env,
+      ).stdout,
+    );
+    assert.equal(maint.ok, true);
+    assert.ok(existsSync(maint.dashboardPath));
+    assert.equal(maint.archive.prunedShards.length, 2);
+    assert.equal(existsSync(oldShard1), false);
+    assert.equal(existsSync(oldShard2), false);
+    assert.equal(existsSync(curShard), true);
+
+    // Text mode digest renders concise human summary
+    const maintText = runCli(["maintain", "--cwd", repo, "--no-harvest"], env).stdout;
+    assert.match(maintText, /\/surg Maintenance Digest/);
+    assert.match(maintText, /Dashboard:/);
   });
 });

@@ -137,6 +137,9 @@ describe("surg-mcp token-compression tools", () => {
     assert.equal(responses.length, 3);
     assert.equal(responses[0].result.serverInfo.name, "surg-mcp");
     assert.equal(responses[1].result.tools.length, 6);
+    const gateSchema = responses[1].result.tools.find((t) => t.name === "surg_gate");
+    assert.ok(gateSchema.inputSchema.properties.action.enum.includes("maintain"));
+    assert.ok(gateSchema.inputSchema.properties.action.enum.includes("archive"));
     assert.equal(responses[2].result.isError, false);
     assert.match(responses[2].result.content[0].text, /OUTLINE/);
   });

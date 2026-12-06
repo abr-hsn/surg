@@ -34,9 +34,10 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { gzipSync } from "node:zlib";
 
 const SCHEMA_VERSION = 3;
-const DEFAULT_SKILL_VERSION = "3.1.0";
+const DEFAULT_SKILL_VERSION = "3.2.0";
 const IS_WINDOWS = process.platform === "win32";
 const USER_CONFIG_PATH = path.join(os.homedir(), ".surg-config.json");
 const MAX_ACTIVE_LESSONS_PER_PROJECT = 10;
@@ -182,9 +183,9 @@ function ensureStoreDirs() {
   if (!existsSync(gitignorePath)) {
     writeFileSync(
       gitignorePath,
-      "# Local derived SQLite DB, ephemeral git baselines, and generated reports.\n" +
-        "# Only events/*.jsonl and rates.json are git-synced.\n" +
-        "*.sqlite\n*.sqlite-wal\n*.sqlite-shm\n*.sqlite-journal\nbaselines/\nreports/\n",
+      "# Local derived SQLite DB, ephemeral git baselines, cold archives, and generated reports.\n" +
+        "# Only events/*.jsonl, archives/summary-*.json, replays/, and rates.json are git-synced.\n" +
+        "*.sqlite\n*.sqlite-wal\n*.sqlite-shm\n*.sqlite-journal\nbaselines/\nreports/\ncold-archive/\n",
       "utf8",
     );
   }
@@ -193,6 +194,8 @@ function ensureStoreDirs() {
     eventsDir,
     baselinesDir,
     replaysDir: path.join(info.dir, "replays"),
+    archivesDir: path.join(info.dir, "archives"),
+    reportsDir: path.join(info.dir, "reports"),
     dbPath: path.join(info.dir, "surg.sqlite"),
     ratesPath: path.join(info.dir, "rates.json"),
   };
@@ -2368,12 +2371,38 @@ function cmdOracle(flags) {
   };
 }
 
+function latestCapsulePath(project) {
+  const safeSlug = String(project || "repo").replace(/[^A-Za-z0-9._-]+/g, "_");
+  return path.join(os.tmpdir(), `surg-capsule-${safeSlug}-latest.md`);
+}
+
 function cmdCapsule(flags) {
   const cwd = flags.cwd ? path.resolve(flags.cwd) : process.cwd();
   const repo = getRepoContext(cwd);
+  const project = flags.project || repo.project;
+  const latestPath = latestCapsulePath(project);
+
+  if (flags.latest) {
+    if (!existsSync(latestPath)) {
+      return { ok: false, project, latestPath, error: `No State Capsule found for "${project}" at ${latestPath}.` };
+    }
+    const content = readFileSync(latestPath, "utf8");
+    if ((flags.format || "json").toLowerCase() === "text") {
+      process.stdout.write(content);
+      return null;
+    }
+    return {
+      ok: true,
+      project,
+      latestPath,
+      chars: content.length,
+      estTokens: Math.ceil(content.length / 4),
+      content,
+    };
+  }
+
   const store = ensureStoreDirs();
   const { db } = syncDatabase(store);
-  const project = flags.project || repo.project;
   const limit = Math.max(1, Math.min(25, parseOptionalInt(flags.limit) ?? 10));
 
   const recentRuns = db
@@ -2483,19 +2512,24 @@ function cmdCapsule(flags) {
   const outPath = path.resolve(flags.out || path.join(os.tmpdir(), `surg-capsule-${project}-${stamp}.md`));
   lines.push(
     `## Resume in Fresh Thread`,
-    `1. Open a **fresh T3 thread** on \`${repo.repoRoot}\`.`,
-    `2. Invoke: \`/surg ${workerHint}\``,
-    `3. Prompt: \`Read ${outPath} and execute: ${nextStep}\``,
+    `1. Open the Ready/Idle fresh T3 thread on \`${repo.repoRoot}\` (or start a fresh thread).`,
+    `2. Quick resume: type \`/surg resume\` (auto-reads \`${latestPath}\`).`,
+    `3. Or explicit: \`/surg ${workerHint}\` → \`Read ${latestPath} and execute: ${nextStep}\``,
     ``,
   );
 
   const markdown = lines.join("\n");
   mkdirSync(path.dirname(outPath), { recursive: true });
   writeFileSync(outPath, markdown, "utf8");
+  if (path.resolve(latestPath) !== outPath) {
+    mkdirSync(path.dirname(latestPath), { recursive: true });
+    writeFileSync(latestPath, markdown, "utf8");
+  }
   return {
     ok: true,
     project,
     outPath,
+    latestPath,
     chars: markdown.length,
     estTokens: Math.ceil(markdown.length / 4),
     runsIncluded: recentRuns.length,
@@ -4349,6 +4383,275 @@ function cmdList(flags) {
   return null;
 }
 
+function cmdArchive(flags) {
+  const before = typeof flags.before === "string" ? flags.before.trim() : "";
+  if (!/^\d{4}-\d{2}$/.test(before)) {
+    return { ok: false, error: "--before YYYY-MM is required (e.g. --before 2026-01)" };
+  }
+  const store = ensureStoreDirs();
+  const outDir = path.resolve(flags.out || flags["drive-dir"] || path.join(store.dir, "cold-archive"));
+  const prune = Boolean(flags.prune);
+
+  const shardMonthRe = /-(\d{4}-\d{2})\.jsonl$/;
+  const allShards = listShardFiles(store);
+  const byYear = new Map();
+  for (const fp of allShards) {
+    const base = path.basename(fp);
+    const m = shardMonthRe.exec(base);
+    if (!m) continue;
+    const ym = m[1];
+    if (ym >= before) continue;
+    const year = ym.slice(0, 4);
+    if (!byYear.has(year)) byYear.set(year, []);
+    byYear.get(year).push({ path: fp, name: base, ym });
+  }
+
+  if (byYear.size === 0) {
+    return { ok: true, before, outDir, archivedYears: [], prunedShards: [], message: `No shards older than ${before}.` };
+  }
+
+  mkdirSync(outDir, { recursive: true });
+  mkdirSync(store.archivesDir, { recursive: true });
+
+  const archivedYears = [];
+  const prunedShards = [];
+  let totalRawBytes = 0;
+  let totalGzipBytes = 0;
+
+  for (const [year, shards] of [...byYear.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    shards.sort((a, b) => a.name.localeCompare(b.name));
+    const chunks = [];
+    let taskCount = 0;
+    let writeBuildCount = 0;
+    let acceptedCount = 0;
+    const usageByHarness = {};
+
+    for (const s of shards) {
+      const text = readFileSync(s.path, "utf8");
+      if (text) chunks.push(text.endsWith("\n") ? text : text + "\n");
+      for (const rawLine of text.split(/\r?\n/)) {
+        if (!rawLine.trim()) continue;
+        let ev;
+        try {
+          ev = JSON.parse(rawLine);
+        } catch {
+          continue;
+        }
+        if (ev.kind === "task") {
+          taskCount++;
+          if (ev.mode === "build" && ev.outcome !== "step0_stop") writeBuildCount++;
+          if (ev.outcome === "accepted") acceptedCount++;
+        } else if (ev.kind === "llm_turn" && !ev.is_bench_overhead) {
+          const h = ev.harness || "unknown";
+          if (!usageByHarness[h]) {
+            usageByHarness[h] = { turns: 0, netTokens: 0, inputPool: 0, cacheRead: 0, ctxSum: 0, peakCtx: 0, feuProxy: 0 };
+          }
+          const u = usageByHarness[h];
+          const inTok = ev.input_tokens || 0;
+          const cr = ev.cache_read_tokens || 0;
+          const cw = ev.cache_write_tokens || 0;
+          const outTok = ev.output_tokens || 0;
+          const ctx = inTok + cr + cw;
+          u.turns++;
+          u.netTokens += ev.total_tokens || ctx + outTok;
+          u.inputPool += ctx;
+          u.cacheRead += cr;
+          u.ctxSum += ctx;
+          if (ctx > u.peakCtx) u.peakCtx = ctx;
+          u.feuProxy += ev.quota_feu || 0;
+        }
+      }
+    }
+
+    const rawBuf = Buffer.from(chunks.join(""), "utf8");
+    const gzBuf = gzipSync(rawBuf, { level: 9 });
+    const gzName = `surg-telemetry-${year}.jsonl.gz`;
+    const gzPath = path.join(outDir, gzName);
+    const sha256 = createHash("sha256").update(gzBuf).digest("hex");
+    writeFileSync(gzPath, gzBuf);
+    writeFileSync(path.join(outDir, `surg-telemetry-${year}.sha256`), `${sha256}  ${gzName}\n`, "utf8");
+
+    // Verify archive on disk before ever pruning raw monthly shards
+    const verifiedSha = createHash("sha256").update(readFileSync(gzPath)).digest("hex");
+    if (verifiedSha !== sha256) {
+      return { ok: false, error: `Checksum mismatch verifying ${gzPath}; aborting archive.` };
+    }
+
+    const harnessRollup = {};
+    for (const [h, u] of Object.entries(usageByHarness)) {
+      harnessRollup[h] = {
+        turns: u.turns,
+        netTokens: u.netTokens,
+        avgCtxK: u.turns ? Math.round((u.ctxSum / u.turns / 1000) * 10) / 10 : 0,
+        peakCtxK: Math.round((u.peakCtx / 1000) * 10) / 10,
+        cacheReadPct: u.inputPool ? Math.round((u.cacheRead / u.inputPool) * 1000) / 10 : null,
+        feuProxy: Math.round(u.feuProxy * 100) / 100,
+      };
+    }
+
+    const summaryPath = path.join(store.archivesDir, `summary-${year}.json`);
+    const summaryObj = {
+      schema_version: SCHEMA_VERSION,
+      year,
+      archivedAt: new Date().toISOString(),
+      archiveFile: gzName,
+      sha256,
+      rawBytes: rawBuf.length,
+      gzipBytes: gzBuf.length,
+      sourceShards: shards.map((s) => s.name),
+      taskCount,
+      writeBuildCount,
+      acceptedCount,
+      usageByHarness: harnessRollup,
+    };
+    writeFileSync(summaryPath, JSON.stringify(summaryObj, null, 2) + "\n", "utf8");
+
+    if (prune) {
+      for (const s of shards) {
+        rmSync(s.path, { force: true });
+        prunedShards.push(s.name);
+      }
+    }
+
+    totalRawBytes += rawBuf.length;
+    totalGzipBytes += gzBuf.length;
+    archivedYears.push({
+      year,
+      archivePath: gzPath,
+      summaryPath,
+      sha256,
+      rawBytes: rawBuf.length,
+      gzipBytes: gzBuf.length,
+      shards: shards.map((s) => s.name),
+    });
+  }
+
+  const savingsPct = totalRawBytes > 0 ? Math.round((1 - totalGzipBytes / totalRawBytes) * 1000) / 10 : 0;
+  return {
+    ok: true,
+    before,
+    outDir,
+    prune,
+    archivedYears,
+    prunedShards,
+    rawBytes: totalRawBytes,
+    gzipBytes: totalGzipBytes,
+    savingsPct,
+  };
+}
+
+function cmdMaintain(flags) {
+  const cwd = flags.cwd ? path.resolve(flags.cwd) : process.cwd();
+  const repo = getRepoContext(cwd);
+  const store = ensureStoreDirs();
+
+  // 1. Harvest local transcripts across all 3 harnesses
+  const harvest = flags["no-harvest"] ? { skipped: true } : cmdHarvest(flags);
+
+  // 2. Check 14-day rework if inside a git repo
+  const rework =
+    flags["no-rework"] || !repo.isGit
+      ? { skipped: true, reason: flags["no-rework"] ? "disabled" : "non-git" }
+      : cmdRework({ ...flags, cwd: repo.repoRoot, record: true });
+
+  // 3. Optional cold archive (before syncing GitHub)
+  const archive = flags["archive-before"]
+    ? cmdArchive({
+        before: flags["archive-before"],
+        out: flags.out || flags["drive-dir"],
+        prune: Boolean(flags.prune),
+      })
+    : null;
+
+  // 4. Refresh local HTML dashboard + pull stats & advisor recommendations
+  const report = aggregateReport(flags);
+  mkdirSync(store.reportsDir, { recursive: true });
+  const dashboardPath = path.join(store.reportsDir, "dashboard.html");
+  writeFileSync(dashboardPath, renderHtml(report), "utf8");
+
+  const advise = cmdAdvise({ ...flags, format: "json" });
+  const evolve = cmdEvolve({ ...flags, format: "json" });
+
+  // 5. Optional GitHub sync (pull + commit + push)
+  const gitSync = flags.sync ? cmdGitSync({ pull: true, commit: true, push: true }) : null;
+
+  const payload = {
+    ok: harvest?.ok !== false && archive?.ok !== false && gitSync?.ok !== false,
+    generatedAt: report.generatedAt,
+    harvest,
+    rework,
+    archive,
+    gitSync,
+    dashboardPath,
+    overall: {
+      tasks: report.overall.total,
+      writeBuilds: report.overall.writeBuildsCount,
+      writeQualityCI: report.overall.writeQualityCI,
+      reworkCI: report.overall.reworkCI,
+      safetyViolations: report.overall.allowlistViolations + report.overall.oracleTampers + report.overall.forbiddenCatches,
+      medianDriverTokens: report.overall.medianDriverTokensPerAccepted,
+      medianWorkerTokens: report.overall.medianWorkerTokensPerAccepted,
+      overheadPct: report.usage.benchOverheadTokenPct,
+    },
+    pools: Object.fromEntries(
+      Object.entries(report.usageByHarness).map(([h, s]) => [
+        h,
+        {
+          turns: s.net.turns,
+          netTokens: s.net.total,
+          avgCtxK: s.avgCtxK,
+          peakCtxK: s.peakCtxK,
+          cacheReadPct: s.cacheReadPct,
+          feuProxy: s.net.quotaFeuProxy,
+          rlPrimaryPct: s.rateLimitPrimaryMaxPct,
+          rlSecondaryPct: s.rateLimitSecondaryMaxPct,
+        },
+      ]),
+    ),
+    routingConfidence: advise.routingConfidence,
+    activeLessonsCount: advise.activeLessonsCount,
+    recommendations: advise.recommendations,
+    proposals: evolve.proposals,
+  };
+
+  if ((flags.format || "text").toLowerCase() === "json") return payload;
+
+  const o = payload.overall;
+  const fmtCI = (ci) =>
+    !ci || !ci.n ? "—" : `${fmtPct(ci.ratePct)} [95%CI ${fmtPct(ci.loPct)}-${fmtPct(ci.hiPct)}]${ci.sufficient ? "" : " (n<10)"}`;
+  const lines = [
+    `=== /surg Maintenance Digest (${payload.generatedAt}) ===`,
+    `Harvest:  ${harvest.skipped ? "skipped" : `+${harvest.newTurnsWritten || 0} new turns across ${harvest.filesScanned || 0} log(s) (${harvest.totalShards || 0} shards)`}`,
+    `Rework:   ${rework.skipped ? `skipped (${rework.reason})` : `${rework.reworkedCount}/${rework.checkedCount} reworked (${rework.project}, ${rework.windowDays}d)`}`,
+    `Quality:  write=${fmtCI(o.writeQualityCI)} | safety_violations=${o.safetyViolations} | overhead=${o.overheadPct}%`,
+    `Medians:  driver=${fmtTok(o.medianDriverTokens)} | worker=${fmtTok(o.medianWorkerTokens)} | routing=${payload.routingConfidence} | lessons=${payload.activeLessonsCount}`,
+    ``,
+    `-- Pools --`,
+  ];
+  for (const [h, p] of Object.entries(payload.pools)) {
+    const rl = p.rlPrimaryPct != null || p.rlSecondaryPct != null ? ` rl=${p.rlPrimaryPct ?? "—"}%/${p.rlSecondaryPct ?? "—"}%` : "";
+    lines.push(
+      `  ${h.padEnd(13)} turns=${String(p.turns).padEnd(5)} net=${fmtTok(p.netTokens).padEnd(8)} avg=${String((p.avgCtxK ?? "—") + "k").padEnd(7)} peak=${String((p.peakCtxK ?? "—") + "k").padEnd(7)} cache=${fmtPct(p.cacheReadPct).padEnd(6)} feu=${fmtTok(p.feuProxy)}${rl}`,
+    );
+  }
+  lines.push(``, `-- Action Items --`);
+  for (const rec of payload.recommendations) {
+    lines.push(`  [${rec.category.toUpperCase()}/${rec.confidence}] ${rec.action}`);
+  }
+  if (archive) {
+    lines.push(
+      ``,
+      `Archive:  ${archive.ok ? `${archive.archivedYears.length} year(s) -> ${archive.outDir} (${archive.savingsPct}% gzip saved, pruned=${archive.prunedShards.length})` : `FAILED: ${archive.error}`}`,
+    );
+  }
+  if (gitSync) {
+    lines.push(`GitSync:  ${gitSync.ok ? gitSync.actions.join(" -> ") : `FAILED at ${gitSync.step}: ${gitSync.stderr || gitSync.error}`}`);
+  }
+  lines.push(`Dashboard: ${dashboardPath}`);
+  process.stdout.write(lines.join("\n") + "\n");
+  return null;
+}
+
 function cmdDoctor() {
   const store = ensureStoreDirs();
   const { db, corrupt, shardCount } = syncDatabase(store);
@@ -4390,16 +4693,21 @@ function cmdDoctor() {
 }
 
 function printHelp() {
-  process.stdout.write(`surg-bench v2.0 — Zero-overhead git/oracle gates + 3-harness usage harvester + statistical telemetry
+  process.stdout.write(`surg-bench v3.2 — Zero-overhead git/oracle gates + 1-command offline maintenance & 3-harness telemetry
 
-Hot-Path Commands (O(1), never touch SQLite or logs except recon/capsule read):
-  baseline      --mode <build|probe|judge> [--allow <csv>] [--oracle <csv>] [--driver p/m@e] [--worker p/m@e] [--task-kind k]
+Simple Offline Command (Run Weekly or Anytime):
+  maintain      [--sync] [--archive-before YYYY-MM] [--drive-dir <dir>] [--prune] [--since 30d] [--format text|json]
+                Runs harvest + rework + HTML dashboard + health/advice digest (+ optional Drive archive & GitHub sync)
+
+Hot-Path Commands (O(1), used automatically by /surg):
+  baseline      --mode <build|probe|judge> [--allow <csv>] [--oracle <csv>] [--require <paths>] [--driver p/m@e] [--worker p/m@e]
   oracle        --run <runId> --cmd "<oracle cmd>" [--tail 20]    Hash-verify & run oracle with clipped tail + temp log
   audit         --run <runId> [--record --outcome <...> --oracle-passed true|false --unresolved-doubts true|false]
   recon         [--cwd <repo>] [--project <p>] [--format text|json]  Budget-capped <=35-line repo snapshot + active gotchas
-  capsule       [--since <sha|runId>] [--project <p>] [--out <file>] [--decisions "..."] [--risks "..."] [--next "..."]
+  capsule       [--latest] [--since <sha|runId>] [--project <p>] [--out <file>] [--decisions "..."] [--risks "..."] [--next "..."]
 
-Offline Telemetry, Stats & Closed-Loop Commands (run out-of-band):
+Advanced / Power Offline Commands:
+  archive       --before YYYY-MM [--drive-dir <dir>] [--prune]    Gzip old monthly shards for Google Drive + compact GitHub rollup
   harvest       [--since 7d|30d|all] [--harness all|claude|codex|antigravity] [--force] [--backfill]
   stats         [--by worker|kind|project|version] [--since 7d|30d] [--project <p>] [--format text|json]
   advise        [--project <p>] [--since 30d] [--format text|json]   Wilson-gated routing + context/quota recommendations
@@ -4409,8 +4717,7 @@ Offline Telemetry, Stats & Closed-Loop Commands (run out-of-band):
   replay        <init|add|record|compare> --set <name> [--id <taskId>] [--base <sha>] [--oracle "<cmd>"] [--variant <v>]
   rework        [--cwd <repo>] [--days 14] [--record]             Check 14-day git rework on accepted /surg runs
   sql           "<SELECT ...>" [--format json|table]
-  annotate      (--id <eventId> | --run <runId>) [--regression true|false] [--quality 1-5] [--oracle-passed true|false] [--cost-usd <n>] [--note <str>]
-  record / session-start / session-end / init-store / sync-db / sync-status / git-sync / list / doctor
+  annotate / record / session-start / session-end / init-store / sync-db / sync-status / git-sync / list / doctor
 `);
 }
 
@@ -4433,6 +4740,8 @@ function main() {
   else if (cmd === "capsule") result = cmdCapsule(flags);
   else if (cmd === "record") result = cmdRecord(flags);
   else if (cmd === "annotate") result = cmdAnnotate(flags);
+  else if (cmd === "maintain") result = cmdMaintain(flags);
+  else if (cmd === "archive") result = cmdArchive(flags);
   else if (cmd === "harvest") result = cmdHarvest(flags);
   else if (cmd === "stats") result = cmdStats(flags);
   else if (cmd === "advise") result = cmdAdvise(flags);

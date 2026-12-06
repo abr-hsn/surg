@@ -16,7 +16,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const SERVER_NAME = "surg-mcp";
-const SERVER_VERSION = "3.1.0";
+const SERVER_VERSION = "3.2.0";
 const IS_WINDOWS = process.platform === "win32";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BENCH_CLI = path.join(HERE, "surg-bench.mjs");
@@ -43,6 +43,8 @@ const ALLOWED_GATE_ACTIONS = new Set([
   "oracle",
   "audit",
   "capsule",
+  "maintain",
+  "archive",
   "stats",
   "advise",
   "evolve",
@@ -723,7 +725,7 @@ const TOOLS = [
   },
   {
     name: "surg_gate",
-    description: "Run surg-bench.mjs action (recon, baseline, oracle, audit, capsule, stats, advise, evolve, lesson, rework).",
+    description: "Run surg-bench.mjs action (recon, baseline, oracle, audit, capsule, maintain, archive, stats, advise, evolve, lesson, rework).",
     inputSchema: {
       type: "object",
       properties: {

@@ -36,7 +36,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const SCHEMA_VERSION = 3;
-const DEFAULT_SKILL_VERSION = "2.0.0";
+const DEFAULT_SKILL_VERSION = "3.0.0";
 const IS_WINDOWS = process.platform === "win32";
 const USER_CONFIG_PATH = path.join(os.homedir(), ".surg-config.json");
 const MAX_ACTIVE_LESSONS_PER_PROJECT = 10;

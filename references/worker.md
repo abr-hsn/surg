@@ -3,8 +3,9 @@
 Read this once before acting. Follow the mode (`Probe`, `Build`, or `Judge`) named in your brief.
 
 ## Hard Rules (All Modes)
-- **Read-only git allowlist ONLY:** `git status`, `git diff`, `git log`, `git show`, `git rev-parse`, `git hash-object` (plus `git bisect` ONLY when explicitly assigned an isolated `worktree` bisect Probe). Every other git command (`add`, `commit`, `stash`, `checkout`, `restore`, `clean`, `switch`, `reset`, `apply`, `rm`, `rebase`, etc.) is forbidden.
+- **Read-only git allowlist ONLY:** `git status`, `git diff`, `git log`, `git show`, `git rev-parse`, `git hash-object` (plus `git bisect` ONLY when explicitly assigned an isolated `worktree` bisect Probe). Every other git command (`add`, `commit`, `stash`, `checkout`, `restore`, `clean`, `switch`, `reset`, `apply`, `rm`, `rebase`, etc.) is forbidden — even inside an isolated worktree.
 - Start **no subagents**.
+- **Token-hygiene tools first:** When the `surg` MCP server is available, prefer `code_outline` + `read_slice` over reading entire large files, `search_compact` over unbounded grep, and `run_compact` for builds/tests so logs stay clipped.
 - Stay strictly within scope: `Probe` and `Judge` modify **zero** repository files; `Build` writes **only** files on the brief's allowlist (never oracle files, test infra, or gitignored files unless explicitly listed).
 
 ## Probe Mode (Read-Only Evidence)
@@ -18,7 +19,7 @@ Read this once before acting. Follow the mode (`Probe`, `Build`, or `Judge`) nam
 
 ## Build Mode (Bounded Implementation)
 1. **Step 0 (Read-Only + Consumer Check):** Read allowlisted files (starting from any provided `file:start-end` anchors) plus bounded reads of direct callers, exports, types, and tests. Name affected downstream consumers; if codebase reality contradicts the frozen spec, relies on an unverified cross-boundary assumption, or requires writing outside the allowlist, **stop immediately with zero file edits** and return `STATUS: step0_stop`.
-2. **Implement Through Green Oracle (Output Hygiene & 25-Turn Cap):** Make minimal surgical edits strictly inside the allowlist until the Driver's acceptance oracle exits `0`. Redirect any command output >30 lines to a temp file outside the repository and inspect only failing lines. Stop cleanly at **~25 turns** with `STATUS: failed` + full trail if still unresolved (do not loop into provider timeouts). Extra tests you add count as supporting evidence only.
+2. **Implement Through Green Oracle (Output Hygiene & 25-Turn Cap):** Make minimal surgical edits strictly inside the allowlist until the Driver's acceptance oracle exits `0`. Redirect any command output >30 lines to a temp file outside the repository (or use `run_compact`) and inspect only failing lines. Stop cleanly at **~25 turns** with `STATUS: failed` + full trail if still unresolved (do not loop into provider timeouts). Extra tests you add count as supporting evidence only.
 3. **Forbidden Moves:** Never add `sleep`/arbitrary retries to mask races, empty/swallowing `catch` blocks, `.skip`/`.only`/`xfail`, `@ts-ignore`/`@ts-expect-error`/`any` suppressions, or hardcoded fixture values.
 4. **Asymmetric Report:**
    - First line: `RUN: <runId> | BASE: <BASE> | MODE: build | STATUS: green | step0_stop | failed`

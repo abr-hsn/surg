@@ -1,0 +1,9 @@
+{
+  "name": "surg",
+  "version": "3.2.0",
+  "description": "Always-on token-compression MCP server, dynamic 1/N-provider T3 Code Driver/Worker orchestration, Ready/Idle capsule rotation, and 1-command 3-harness usage telemetry.",
+  "author": { "name": "abr-hsn" },
+  "repository": "https://github.com/abr-hsn/surg",
+  "license": "MIT",
+  "keywords": ["t3code", "mcp", "orchestration", "token-compression", "telemetry", "capsules"]
+}

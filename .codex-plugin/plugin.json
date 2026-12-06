@@ -1,0 +1,30 @@
+{
+  "name": "surg",
+  "version": "3.2.0",
+  "description": "Always-on token-compression MCP server, dynamic 1/N-provider T3 Code Driver/Worker orchestration, Ready/Idle capsule rotation, and 1-command 3-harness usage telemetry.",
+  "author": {
+    "name": "abr-hsn",
+    "url": "https://github.com/abr-hsn"
+  },
+  "homepage": "https://github.com/abr-hsn/surg",
+  "repository": "https://github.com/abr-hsn/surg",
+  "license": "MIT",
+  "keywords": ["t3code", "mcp", "orchestration", "token-compression", "telemetry", "capsules"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "surg",
+    "shortDescription": "Token-compression MCP + dynamic T3 Code Driver/Worker orchestration + 1-command telemetry.",
+    "longDescription": "Multiply effective work across Antigravity, Claude, and Codex (single- or multi-provider) with always-on surg-mcp compression, Ready/Idle State Capsule rotation, hash-locked oracles, and 1-command offline maintenance.",
+    "developerName": "abr-hsn",
+    "category": "Developer Tools",
+    "websiteURL": "https://github.com/abr-hsn/surg",
+    "capabilities": ["Read", "Write"],
+    "brandColor": "#38BDF8",
+    "logo": "./assets/logo.svg",
+    "composerIcon": "./assets/logo.svg",
+    "defaultPrompt": [
+      "Use $surg to activate dynamic T3 Code Driver/Worker mode.",
+      "Use $surg resume to continue from the latest State Capsule."
+    ]
+  }
+}

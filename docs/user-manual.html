@@ -615,7 +615,7 @@ node "D:/06-ABR/DEV/surg/skills/surg/scripts/surg-bench.mjs" doctor</code></pre>
         </div>
         <div class="cmd-big">
           <span class="cmd-tag">rotate</span>
-          <span class="cmd-desc">Save a State Capsule, open a brand-new <strong>Ready/Idle</strong> T3 thread, settle the old bloated thread, and give you the link.</span>
+          <span class="cmd-desc">Save a State Capsule, open a brand-new <strong>Ready/Idle</strong> T3 thread, settle the old bloated thread, and give you the link. Add instructions (<code>rotate &lt;next task&gt;</code>) to have the new thread <strong>go ahead immediately</strong> instead of waiting idle.</span>
         </div>
         <div class="cmd-big">
           <span class="cmd-tag">/surg resume</span>
@@ -746,7 +746,7 @@ node "D:/06-ABR/DEV/surg/skills/surg/scripts/surg-bench.mjs" doctor</code></pre>
         </div>
 
         <p>
-          Because the fresh thread opens <strong>Ready/Idle</strong> (nothing runs until you hit Send), you can review or tweak the model/effort before continuing—and context drops from <code>200k+</code> right back to <code>~15k</code>.
+          Plain <code>rotate</code> opens the fresh thread <strong>Ready/Idle</strong> (nothing runs until you hit Send) so you can review or tweak the model/effort before continuing. Want it to start right away? Add instructions — e.g. <code>rotate implement phase 2 and run tests</code> — and the new thread loads the capsule and <strong>goes ahead immediately</strong>, while context drops from <code>200k+</code> right back to startup baseline.
         </p>
       </section>
 

@@ -3322,12 +3322,18 @@ function summarizeUsageTurns(turns) {
   };
   let ctxSum = 0;
   let peakCtx = 0;
+  const firstCtxBySession = new Map();
   const rlPrim = [];
   const rlSec = [];
 
   for (const u of turns) {
     if (typeof u.rate_limit_primary_pct === "number") rlPrim.push(u.rate_limit_primary_pct);
     if (typeof u.rate_limit_secondary_pct === "number") rlSec.push(u.rate_limit_secondary_pct);
+    const rawTurnCtx = (u.input_tokens || 0) + (u.cache_read_tokens || 0) + (u.cache_write_tokens || 0);
+    if (u.session_id && rawTurnCtx > 0) {
+      const sk = `${u.harness || ""}:${u.session_id}`;
+      if (!firstCtxBySession.has(sk)) firstCtxBySession.set(sk, rawTurnCtx);
+    }
 
     if (u.is_bench_overhead) {
       overhead.turns++;
@@ -3374,11 +3380,18 @@ function summarizeUsageTurns(turns) {
   net.quotaFeuProxy = Math.round(net.quotaFeuProxy);
   overhead.costUsd = Math.round(overhead.costUsd * 10000) / 10000;
 
+  const startupVals = [...firstCtxBySession.values()];
+  const startupMed = percentile(startupVals, 50);
+  const startupMax = startupVals.length ? Math.max(...startupVals) : null;
+
   return {
     grossTurns: net.turns + overhead.turns,
     grossTokens: grossTotal,
+    sessionsCount: firstCtxBySession.size,
     net,
     overhead,
+    startupMedK: startupMed != null ? Math.round((startupMed / 1000) * 10) / 10 : null,
+    startupMaxK: startupMax != null ? Math.round((startupMax / 1000) * 10) / 10 : null,
     avgCtxK: net.turns ? Math.round((ctxSum / net.turns / 1000) * 10) / 10 : null,
     peakCtxK: peakCtx ? Math.round((peakCtx / 1000) * 10) / 10 : null,
     cacheReadPct: pct(net.cacheRead, netInputPool),
@@ -3491,7 +3504,7 @@ function aggregateReport(flags) {
   const sinceMs = parseSince(flags.since);
   const untilMs = flags.until ? Date.parse(flags.until) : null;
 
-  const sessionsCount = db.prepare("SELECT COUNT(*) AS n FROM sessions").get().n;
+  const loggedSessionsCount = db.prepare("SELECT COUNT(*) AS n FROM sessions").get().n;
   let tasks = db.prepare("SELECT * FROM v_tasks ORDER BY timestamp ASC").all();
   let turns = db.prepare("SELECT * FROM llm_turns ORDER BY timestamp ASC").all();
   db.close();
@@ -3553,6 +3566,7 @@ function aggregateReport(flags) {
 
   const overall = summarizeTasks(tasks);
   const usage = summarizeUsageTurns(turns);
+  const sessionsCount = Math.max(loggedSessionsCount, usage.sessionsCount || 0);
   const usageByHarness = groupTurns(turns, (u) => u.harness || "(unknown)");
   const usageByModel = groupTurns(turns, (u) => `${u.harness}/${u.model || "(unknown)"}`);
   const usageByProject = groupTurns(turns, (u) => u.project || "(unattributed)");
@@ -3648,8 +3662,9 @@ function renderText(r) {
     if (!entries.length) return;
     out.push(`\n-- ${title} --`);
     for (const [k, s] of entries.slice(0, 15)) {
+      const t1Str = s.startupMedK != null ? `  t1=${String(s.startupMedK + "k").padEnd(6)}` : "";
       out.push(
-        `  ${k.padEnd(36)} turns=${String(s.net.turns).padEnd(5)} net=${fmtTok(s.net.total).padEnd(8)} cache=${fmtPct(s.cacheReadPct).padEnd(6)} out=${fmtTok(s.net.output).padEnd(7)} think=${fmtTok(s.net.thinking).padEnd(7)} ovhd=${String(s.benchOverheadTokenPct + "%").padEnd(6)} cost=${fmtUsd(s.net.pricedTurns ? s.net.costUsd : null)}`,
+        `  ${k.padEnd(36)} turns=${String(s.net.turns).padEnd(5)} net=${fmtTok(s.net.total).padEnd(8)} cache=${fmtPct(s.cacheReadPct).padEnd(6)} out=${fmtTok(s.net.output).padEnd(7)} think=${fmtTok(s.net.thinking).padEnd(7)} ovhd=${String(s.benchOverheadTokenPct + "%").padEnd(6)} cost=${fmtUsd(s.net.pricedTurns ? s.net.costUsd : null)}${t1Str}`,
       );
     }
   };
@@ -4022,8 +4037,21 @@ function cmdAdvise(flags) {
     });
   }
 
-  // 2. Context hygiene, cache-thrash & provider cliff advice (turn-level n is large right away!)
+  // 2. Context hygiene, startup bloat, cache-thrash & provider cliff advice (turn-level n is large right away!)
   for (const [harness, u] of Object.entries(r.usageByHarness)) {
+    if (u.sessionsCount >= 3 && u.startupMedK != null && u.startupMedK >= 30) {
+      const hint =
+        harness === "claude"
+          ? "Trim unused global MCP servers (~/.claude.json) and synced plugin skills, and avoid full_thread_summary provider handoffs."
+          : harness === "codex"
+            ? "Trim bloated Codex MEMORY_SUMMARY and unused ~/.codex/config.toml MCP servers to preserve <=75k headroom."
+            : "Audit global MCP tool schemas, plugins, and rules to shrink Turn-1 baseline.";
+      recommendations.push({
+        category: "startup_bloat",
+        confidence: u.startupMedK >= 50 ? "high" : "medium",
+        action: `${harness} starts at ${u.startupMedK}k median on Turn 1 (max ${u.startupMaxK}k across ${u.sessionsCount} sessions). ${hint}`,
+      });
+    }
     if (u.net.turns >= 20 && u.avgCtxK != null && u.avgCtxK > 85) {
       recommendations.push({
         category: "context_hygiene",
@@ -4258,8 +4286,11 @@ function cmdStats(flags) {
   const pools = {};
   for (const [h, s] of Object.entries(r.usageByHarness)) {
     pools[h] = {
+      sessions: s.sessionsCount,
       netTurns: s.net.turns,
       netTokens: s.net.total,
+      startupMedK: s.startupMedK,
+      startupMaxK: s.startupMaxK,
       avgCtxK: s.avgCtxK,
       peakCtxK: s.peakCtxK,
       cacheReadPct: s.cacheReadPct,
@@ -4330,8 +4361,9 @@ function cmdStats(flags) {
       p.rateLimitPrimaryMaxPct != null || p.rateLimitSecondaryMaxPct != null
         ? ` rl=${p.rateLimitPrimaryMaxPct ?? "—"}%/${p.rateLimitSecondaryMaxPct ?? "—"}%`
         : "";
+    const t1 = p.startupMedK != null ? ` t1_med=${String(p.startupMedK + "k").padEnd(6)}` : "";
     out.push(
-      `  ${h.padEnd(14)} turns=${String(p.netTurns).padEnd(5)} net=${fmtTok(p.netTokens).padEnd(8)} avg_ctx=${String((p.avgCtxK ?? "—") + "k").padEnd(7)} peak=${String((p.peakCtxK ?? "—") + "k").padEnd(7)} cache=${fmtPct(p.cacheReadPct).padEnd(6)} feu_proxy=${fmtTok(p.feuProxy)}${rl}`,
+      `  ${h.padEnd(14)} turns=${String(p.netTurns).padEnd(5)} net=${fmtTok(p.netTokens).padEnd(8)} avg_ctx=${String((p.avgCtxK ?? "—") + "k").padEnd(7)} peak=${String((p.peakCtxK ?? "—") + "k").padEnd(7)} cache=${fmtPct(p.cacheReadPct).padEnd(6)} feu_proxy=${fmtTok(p.feuProxy)}${t1}${rl}`,
     );
   }
   out.push(``, `-- Breakdown by ${by} (Wilson 95% CI) --`);

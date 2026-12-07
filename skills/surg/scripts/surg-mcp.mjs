@@ -500,19 +500,41 @@ function findNewestLog(roots, matchFn, maxDepth = 6) {
   return best;
 }
 
-export function evaluatePulse({ harness = "none", model = null, turns = 0, lastCtx = 0, ctxSum = 0, peakCtx = 0, cacheSum = 0, inputPool = 0 }) {
+export function evaluatePulse({
+  harness = "none",
+  model = null,
+  turns = 0,
+  lastCtx = 0,
+  ctxSum = 0,
+  peakCtx = 0,
+  cacheSum = 0,
+  inputPool = 0,
+  startupCtx = null,
+}) {
   const lastK = Math.round((lastCtx / 1000) * 10) / 10;
   const avgK = turns ? Math.round((ctxSum / turns / 1000) * 10) / 10 : 0;
   const peakK = Math.round((peakCtx / 1000) * 10) / 10;
+  const startupK = startupCtx != null && startupCtx > 0 ? Math.round((startupCtx / 1000) * 10) / 10 : null;
+  const deltaK = startupK != null ? Math.round(Math.max(0, lastK - startupK) * 10) / 10 : null;
   const cachePct = inputPool ? Math.round((cacheSum / inputPool) * 1000) / 10 : null;
-  // EOQ C_max* thresholds: keep Driver strictly below Context Rot & provider cliffs
-  const status = lastK >= 85 || turns >= 25 ? "red" : lastK >= 55 || turns >= 15 ? "yellow" : "green";
+  const m = String(model || "").toLowerCase();
+  const isCodex = harness === "codex" || /gpt-6\.2|gpt-6-(?:astra|sol)/.test(m);
+  // Startup-aware EOQ C_max* thresholds: keep Codex <=75k, standard <=85k, and avoid false Turn-1 red on high-startup harnesses (e.g. Claude >=45k Turn-1)
+  let status;
+  if (startupK != null && startupK >= 45 && !isCodex) {
+    status = deltaK >= 65 || lastK >= 150 || turns >= 25 ? "red" : deltaK >= 35 || lastK >= 110 || turns >= 15 ? "yellow" : "green";
+  } else {
+    const redK = isCodex ? 75 : 85;
+    status = lastK >= redK || turns >= 25 ? "red" : lastK >= 55 || turns >= 15 ? "yellow" : "green";
+  }
   const alarms = [];
+  if (startupK != null && startupK >= 45) {
+    alarms.push(`STARTUP_BLOAT (${startupK}k on Turn 1): trim unused global MCP servers/plugin skills or stale handoff summaries to recover headroom.`);
+  }
   if (turns >= 3 && cachePct !== null && cachePct < 70) {
     alarms.push("CACHE_THRASH (<70%): avoid mid-thread effort/model flips, dynamic Token-0 strings, or >5m build stalls.");
   }
-  const m = String(model || "").toLowerCase();
-  if ((harness === "codex" || /gpt-6\.2|gpt-6-(?:astra|sol)/.test(m)) && lastK >= 250) {
+  if (isCodex && lastK >= 250) {
     alarms.push("CLIFF_272K: at/near OpenAI 272k cliff (2x input/cache, 1.5x output); rotate via State Capsule now.");
   }
   if (m.includes("haiku") && lastK >= 90) {
@@ -523,14 +545,36 @@ export function evaluatePulse({ harness = "none", model = null, turns = 0, lastC
   }
   const action =
     status === "red"
-      ? "STOP AT VERIFIED BOUNDARY: emit State Capsule via surg_gate(capsule) and ask user to open a fresh thread."
+      ? "STOP AT VERIFIED BOUNDARY: pause and offer 'rotate' (Ready/Idle) or 'rotate <next task>' (auto-run) via State Capsule."
       : status === "yellow"
         ? "Tighten context: use code_outline/read_slice/run_compact, offload bulky work to a worker, and prepare State Capsule."
         : "continue";
-  return { harness, model, turns, last_ctx_k: lastK, avg_ctx_k: avgK, peak_ctx_k: peakK, cache_hit_pct: cachePct, status, alarms, action };
+  return {
+    harness,
+    model,
+    turns,
+    startup_ctx_k: startupK,
+    delta_ctx_k: deltaK,
+    last_ctx_k: lastK,
+    avg_ctx_k: avgK,
+    peak_ctx_k: peakK,
+    cache_hit_pct: cachePct,
+    status,
+    alarms,
+    action,
+  };
 }
 
-export function toolSessionPulse({ cwd, project }) {
+export function formatPassivePulseFooter(pulse) {
+  if (!pulse) return "";
+  const criticalAlarms = (pulse.alarms || []).filter((a) => /^(CLIFF_|CARBON_3X_QUOTA)/.test(a));
+  if (pulse.status !== "red" && criticalAlarms.length === 0) return "";
+  const growth = pulse.startup_ctx_k != null ? ` (+${pulse.delta_ctx_k}k from ${pulse.startup_ctx_k}k)` : "";
+  const alarmTag = criticalAlarms.length ? ` | ${criticalAlarms[0].split(":")[0]}` : "";
+  return `\n[SURG PULSE ${pulse.status.toUpperCase()} | ${pulse.last_ctx_k}k${growth} · ${pulse.turns}t${alarmTag} | Pause at next clean boundary and offer 'rotate' or 'rotate <next task>']`;
+}
+
+function readActiveSessionPulse() {
   const home = os.homedir();
   const candidates = [
     {
@@ -558,6 +602,7 @@ export function toolSessionPulse({ cwd, project }) {
     let ctxSum = 0;
     let lastCtx = 0;
     let peakCtx = 0;
+    let startupCtx = null;
     let cacheSum = 0;
     let inputPool = 0;
     let lastModel = null;
@@ -573,6 +618,7 @@ export function toolSessionPulse({ cwd, project }) {
         const ctx = (o.input_tokens || 0) + (o.cache_read_tokens || 0);
         if (ctx === 0) continue;
         turns++;
+        if (startupCtx === null) startupCtx = ctx;
         lastCtx = ctx;
         ctxSum += ctx;
         if (ctx > peakCtx) peakCtx = ctx;
@@ -584,6 +630,7 @@ export function toolSessionPulse({ cwd, project }) {
         const ctx = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
         if (ctx === 0) continue;
         turns++;
+        if (startupCtx === null) startupCtx = ctx;
         lastCtx = ctx;
         ctxSum += ctx;
         if (ctx > peakCtx) peakCtx = ctx;
@@ -595,6 +642,7 @@ export function toolSessionPulse({ cwd, project }) {
         const ctx = u.input_tokens || 0;
         if (ctx === 0) continue;
         turns++;
+        if (startupCtx === null) startupCtx = ctx;
         lastCtx = ctx;
         ctxSum += ctx;
         if (ctx > peakCtx) peakCtx = ctx;
@@ -605,8 +653,30 @@ export function toolSessionPulse({ cwd, project }) {
       }
     }
 
-    pulse = evaluatePulse({ harness: active.harness, model: lastModel, turns, lastCtx, ctxSum, peakCtx, cacheSum, inputPool });
+    pulse = evaluatePulse({ harness: active.harness, model: lastModel, turns, lastCtx, ctxSum, peakCtx, cacheSum, inputPool, startupCtx });
   }
+
+  return { active, pulse };
+}
+
+let passivePulseCache = { checkedAt: 0, footer: "" };
+function getPassivePulseFooter() {
+  if (process.env.SURG_DISABLE_PASSIVE_PULSE === "1") return "";
+  const now = Date.now();
+  if (now - passivePulseCache.checkedAt < 30_000) return passivePulseCache.footer;
+  let footer = "";
+  try {
+    const { active, pulse } = readActiveSessionPulse();
+    if (active && now - active.file.mtimeMs <= 180_000) {
+      footer = formatPassivePulseFooter(pulse);
+    }
+  } catch {}
+  passivePulseCache = { checkedAt: now, footer };
+  return footer;
+}
+
+export function toolSessionPulse({ cwd, project }) {
+  const { pulse } = readActiveSessionPulse();
 
   // Pull active repo gotchas via surg-bench lesson list (fast, compact)
   const targetProj = project || (cwd ? path.basename(path.resolve(cwd)) : null);
@@ -624,8 +694,9 @@ export function toolSessionPulse({ cwd, project }) {
     }
   }
 
+  const startupPart = pulse.startup_ctx_k != null ? ` | startup=${pulse.startup_ctx_k}k (+${pulse.delta_ctx_k}k)` : "";
   const lines = [
-    `PULSE [${pulse.status.toUpperCase()}] harness=${pulse.harness}${pulse.model ? `/${pulse.model}` : ""} | turns=${pulse.turns} | last_ctx=${pulse.last_ctx_k}k (avg=${pulse.avg_ctx_k}k, peak=${pulse.peak_ctx_k}k) | cache=${pulse.cache_hit_pct ?? "—"}%`,
+    `PULSE [${pulse.status.toUpperCase()}] harness=${pulse.harness}${pulse.model ? `/${pulse.model}` : ""} | turns=${pulse.turns} | last_ctx=${pulse.last_ctx_k}k (avg=${pulse.avg_ctx_k}k, peak=${pulse.peak_ctx_k}k)${startupPart} | cache=${pulse.cache_hit_pct ?? "—"}%`,
     `ACTION: ${pulse.action}`,
   ];
   for (const a of pulse.alarms) lines.push(`ALARM: ${a}`);
@@ -786,12 +857,14 @@ function handleMessage(req) {
 
   if (method === "tools/call") {
     try {
-      const res = handleToolCall(params?.name, params?.arguments || {});
+      const toolName = params?.name;
+      const res = handleToolCall(toolName, params?.arguments || {});
+      const passiveFooter = !res.isError && toolName !== "session_pulse" ? getPassivePulseFooter() : "";
       send({
         jsonrpc: "2.0",
         id,
         result: {
-          content: [{ type: "text", text: res.text }],
+          content: [{ type: "text", text: res.text + passiveFooter }],
           isError: Boolean(res.isError),
         },
       });

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   compressCommandOutput,
   evaluatePulse,
+  formatPassivePulseFooter,
   toolCodeOutline,
   toolReadSlice,
   toolRunCompact,
@@ -164,5 +165,55 @@ describe("surg-mcp token-compression tools", () => {
     const rCarbon = evaluatePulse({ harness: "antigravity", model: "gemini-4-carbon", turns: 5, lastCtx: 40_000, ctxSum: 180_000, peakCtx: 40_000, cacheSum: 160_000, inputPool: 180_000 });
     assert.equal(rCarbon.status, "green");
     assert.ok(rCarbon.alarms.some((a) => a.includes("CARBON_3X_QUOTA")));
+    assert.match(formatPassivePulseFooter(rCarbon), /CARBON_3X_QUOTA/);
+  });
+
+  it("adapts session_pulse thresholds for high-startup harnesses, enforces Codex 75k cap, and formats passive red footers", () => {
+    // Claude starting at 75k should stay green on Turn 2 (+7k growth), warn STARTUP_BLOAT, and turn red at +65k growth
+    const cStart = evaluatePulse({
+      harness: "claude",
+      model: "claude-opus-5-5",
+      turns: 2,
+      startupCtx: 75_000,
+      lastCtx: 82_000,
+      ctxSum: 157_000,
+      peakCtx: 82_000,
+      cacheSum: 75_000,
+      inputPool: 157_000,
+    });
+    assert.equal(cStart.status, "green");
+    assert.equal(cStart.startup_ctx_k, 75);
+    assert.equal(cStart.delta_ctx_k, 7);
+    assert.ok(cStart.alarms.some((a) => a.includes("STARTUP_BLOAT")));
+    assert.equal(formatPassivePulseFooter(cStart), "");
+
+    const cRed = evaluatePulse({
+      harness: "claude",
+      model: "claude-opus-5-5",
+      turns: 14,
+      startupCtx: 75_000,
+      lastCtx: 142_000,
+      ctxSum: 1_500_000,
+      peakCtx: 142_000,
+      cacheSum: 1_400_000,
+      inputPool: 1_500_000,
+    });
+    assert.equal(cRed.status, "red");
+    assert.match(formatPassivePulseFooter(cRed), /SURG PULSE RED.*142k \(\+67k from 75k\).*rotate <next task>/);
+
+    // Codex turns red at 75k to stay well below the 272k pricing cliff
+    const codexCap = evaluatePulse({
+      harness: "codex",
+      model: "gpt-6.2-sol",
+      turns: 10,
+      startupCtx: 34_000,
+      lastCtx: 76_000,
+      ctxSum: 550_000,
+      peakCtx: 76_000,
+      cacheSum: 500_000,
+      inputPool: 550_000,
+    });
+    assert.equal(codexCap.status, "red");
+    assert.match(formatPassivePulseFooter(codexCap), /SURG PULSE RED.*76k/);
   });
 });

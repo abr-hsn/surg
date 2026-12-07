@@ -998,4 +998,83 @@ describe("surg-bench v2.0 regression fixes, clipped oracle, capsule, lessons, re
     assert.match(maintText, /\/surg Maintenance Digest/);
     assert.match(maintText, /Dashboard:/);
   });
+
+  it("counts distinct harvested sessions and surfaces per-provider Turn-1 startup bloat in stats, report, and advise", () => {
+    const store = makeTmp("surg-startup-");
+    const env = { SURG_DATA_DIR: store, SURG_HOST_SLUG: "box3" };
+    mkdirSync(path.join(store, "events"), { recursive: true });
+    const shard = path.join(store, "events", "box3-2026-12.jsonl");
+    const lines = [
+      // 3 Claude sessions starting at 60k, 75k, 80k (median 75k)
+      ...[
+        ["c1", 60_000, 90_000],
+        ["c2", 75_000, 110_000],
+        ["c3", 80_000, 120_000],
+      ].flatMap(([sid, t1, t2], idx) => [
+        {
+          schema_version: 3,
+          kind: "llm_turn",
+          turn_id: `t_${sid}_1`,
+          timestamp: `2026-12-07T10:0${idx}:00.000Z`,
+          harness: "claude",
+          session_id: sid,
+          model: "claude-opus-5-5",
+          input_tokens: 1000,
+          cache_read_tokens: t1 - 1000,
+          cache_write_tokens: 0,
+          output_tokens: 400,
+          total_tokens: t1 + 400,
+          is_bench_overhead: 0,
+        },
+        {
+          schema_version: 3,
+          kind: "llm_turn",
+          turn_id: `t_${sid}_2`,
+          timestamp: `2026-12-07T10:0${idx}:30.000Z`,
+          harness: "claude",
+          session_id: sid,
+          model: "claude-opus-5-5",
+          input_tokens: 1000,
+          cache_read_tokens: t2 - 1000,
+          cache_write_tokens: 0,
+          output_tokens: 400,
+          total_tokens: t2 + 400,
+          is_bench_overhead: 0,
+        },
+      ]),
+      // 1 lean Antigravity session starting at 18k
+      {
+        schema_version: 3,
+        kind: "llm_turn",
+        turn_id: "t_ag1_1",
+        timestamp: "2026-12-07T11:00:00.000Z",
+        harness: "antigravity",
+        session_id: "ag1",
+        model: "gemini-4-neon",
+        input_tokens: 18_000,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        output_tokens: 300,
+        total_tokens: 18_300,
+        is_bench_overhead: 0,
+      },
+    ];
+    writeFileSync(shard, lines.map((x) => JSON.stringify(x)).join("\n") + "\n", "utf8");
+
+    const rep = JSON.parse(runCli(["report", "--format", "json"], env).stdout);
+    assert.equal(rep.sessionsCount, 4);
+    assert.equal(rep.usageByHarness.claude.startupMedK, 75);
+    assert.equal(rep.usageByHarness.claude.startupMaxK, 80);
+    assert.equal(rep.usageByHarness.antigravity.startupMedK, 18);
+
+    const statsJson = JSON.parse(runCli(["stats", "--format", "json"], env).stdout);
+    assert.equal(statsJson.pools.claude.sessions, 3);
+    assert.equal(statsJson.pools.claude.startupMedK, 75);
+
+    const adv = JSON.parse(runCli(["advise", "--format", "json"], env).stdout);
+    const bloatRec = adv.recommendations.find((r) => r.category === "startup_bloat");
+    assert.ok(bloatRec, "expected startup_bloat advice for 75k Claude Turn-1");
+    assert.equal(bloatRec.confidence, "high");
+    assert.match(bloatRec.action, /75k median on Turn 1/);
+  });
 });

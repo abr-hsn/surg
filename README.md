@@ -32,7 +32,7 @@ node skills/surg/scripts/surg-bench.mjs doctor
 
 ## Everyday Commands
 
-- **In chat (T3 Code):** `/surg` · `/surg <model> <effort>` · `rotate` (opens Ready/Idle fresh thread & settles old one) · `/surg resume` · `surg off`
+- **In chat (T3 Code):** `/surg` · `/surg <model> <effort>` · `rotate` (opens Ready/Idle fresh thread & settles old one) · `rotate <instructions>` (launches fresh thread and goes ahead immediately) · `/surg resume` · `surg off`
 - **Offline (weekly):**
   ```bash
   # Harvest all 3 harnesses + rework check + HTML dashboard + concise health digest

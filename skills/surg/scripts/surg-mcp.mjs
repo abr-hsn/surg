@@ -5,7 +5,7 @@
  * monitoring, and 1-call /surg gate access across T3 Code, Claude, Codex, and
  * Antigravity.
  *
- * Schema footprint: 6 tools (~650 tokens total) -> pays for itself on turn 1.
+ * Schema footprint: 6 tools (~471 tokens total) -> pays for itself on turn 1.
  */
 
 import { spawnSync } from "node:child_process";
@@ -16,7 +16,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const SERVER_NAME = "surg-mcp";
-const SERVER_VERSION = "3.2.0";
+const SERVER_VERSION = "3.3.0";
 const IS_WINDOWS = process.platform === "win32";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BENCH_CLI = path.join(HERE, "surg-bench.mjs");
@@ -541,7 +541,7 @@ export function evaluatePulse({
     alarms.push("CLIFF_100K: at/near Claude Haiku 100k cliff (5x all tokens); rotate or switch tier now.");
   }
   if (harness === "antigravity" && m.includes("carbon")) {
-    alarms.push("CARBON_3X_QUOTA: Gemini 4 Carbon carries ~3x Antigravity quota weight; prefer Neon/Hydrogen or Claude/Codex.");
+    alarms.push("CARBON_3X_QUOTA: Gemini 4 Carbon carries ~4x Neon / ~8x Hydrogen quota weight; prefer Neon/Hydrogen or Claude/Codex.");
   }
   const action =
     status === "red"

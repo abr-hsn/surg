@@ -37,7 +37,7 @@ import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
 
 const SCHEMA_VERSION = 3;
-const DEFAULT_SKILL_VERSION = "3.2.0";
+const DEFAULT_SKILL_VERSION = "3.3.0";
 const IS_WINDOWS = process.platform === "win32";
 const USER_CONFIG_PATH = path.join(os.homedir(), ".surg-config.json");
 const MAX_ACTIVE_LESSONS_PER_PROJECT = 10;
@@ -57,14 +57,61 @@ const FORBIDDEN_RULES = [
   },
   { id: "sleep-hack", re: /\b(?:time\.sleep|asyncio\.sleep|Thread\.sleep)\s*\(|new\s+Promise\s*\([^)]*setTimeout\b/ },
   { id: "empty-catch", re: /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/ },
+  // Tested against "<previous added line>\n<line>" so a two-line `except X:` / `pass` is caught once, on the `pass` line.
+  {
+    id: "python-swallow",
+    window: true,
+    re: /(?:^|\n)\s*except\b[^:\n]*:\s*(?:\n\s*)?(?:pass|return(?:\s+(?:None|True|False|0))?)\s*(?:#[^\n]*)?$/,
+  },
+  // A test that exits the process reports success without running its assertions.
+  {
+    id: "exit-in-test",
+    onlyTests: true,
+    re: /\b(?:process\.exit|sys\.exit|os\._exit|std::(?:exit|_Exit|quick_exit)|_Exit|quick_exit)\s*\(|(?<![\w.:])exit\s*\(\s*0\s*\)/,
+  },
+  // Production code that detects the test runner can special-case the oracle.
+  {
+    id: "test-env-branch",
+    skipTests: true,
+    re: /\bNODE_ENV\b[^\n]*['"`]test['"`]|['"`]test['"`][^\n]*\bNODE_ENV\b|\b(?:PYTEST_CURRENT_TEST|VITEST|JEST_WORKER_ID)\b/,
+  },
 ];
+
+const TEST_PATH_RE =
+  /(?:^|\/)(?:tests?|__tests__|specs?)\/|(?:^|\/)test_[^/]*$|[._-](?:test|spec)\.[^/]+$|_test\.[^/]+$|(?:^|\/)(?:conftest\.py|(?:jest|vitest|playwright|cypress)\.config\.[^/]+)$/i;
+
+function forbiddenRuleHits(file, body, prevBody) {
+  const isTest = TEST_PATH_RE.test(file);
+  const ids = [];
+  for (const rule of FORBIDDEN_RULES) {
+    if ((rule.onlyTests && !isTest) || (rule.skipTests && isTest)) continue;
+    if (rule.re.test(rule.window ? `${prevBody}\n${body}` : body)) ids.push(rule.id);
+  }
+  return ids;
+}
+
+const SURG_RUN_HEADER_RE = /surg:run=(run_[A-Za-z0-9_]+)/;
+const MODEL_OUTPUT_LINE_RE = /"type":"assistant"|"role":"assistant"|"type":"(?:reasoning|function_call|agent_message)"|"PLANNER_RESPONSE"/;
+
+// A delegated worker's transcript opens with the Driver's brief, so a run header seen before any model
+// output marks the whole file as that run's worker. Later mentions (e.g. the Driver's own dispatch) do not count.
+function findWorkerRunHeader(lines) {
+  for (const raw of lines) {
+    if (!raw) continue;
+    if (MODEL_OUTPUT_LINE_RE.test(raw)) return null;
+    const m = SURG_RUN_HEADER_RE.exec(raw);
+    if (m) return m[1];
+  }
+  return null;
+}
 
 const BENCH_CALL_RE = /surg-bench\.mjs/i;
 const BENCH_GATE_RE = /surg-bench\.mjs["']?\s+(?:baseline|audit|oracle|capsule|recon)\b/i;
 const EXPLICIT_RUN_RE = /--run(?:=|\s+)(run_[A-Za-z0-9_]+)/;
 
-// Optional proxy weights normalized to Claude Opus 5.5 ($4/$20 = 1.0); override in rates.json under "quota_weights".
-// Incorporates Dec 2026 provider economics (e.g. Antigravity Carbon ~3x quota weight, Fable 5.2 = 2x Opus).
+// quota_feu: subscription-quota weight normalized to Claude Opus 5.5 ($4/$20 = 1.0); override in rates.json under "quota_weights".
+// It models plan burn, not API billing (Carbon 3.0 = 4x Neon / 8x Hydrogen on Antigravity; Fable 5.2 = 2x Opus);
+// API-equivalent USD lives in estimated_cost_usd (DEFAULT_API_RATES below).
 // Always reported alongside primary per-pool token metrics, never as a substitute.
 const DEFAULT_QUOTA_WEIGHTS = {
   "gemini-4-carbon": 3.0,
@@ -84,6 +131,37 @@ const DEFAULT_QUOTA_WEIGHTS = {
   "gpt-5.6-luna": 0.025,
   "codex-auto-review": 0.1,
 };
+
+// Published API list prices, USD per 1M tokens (Anthropic, OpenAI and Google pricing pages, Dec 2026).
+// Feeds estimated_cost_usd; rates.json "models" entries override per model. Unlisted models stay unpriced.
+// OpenAI cache_write is the 30-minute write (1.25x); Gemini implicit caching has no write surcharge.
+const DEFAULT_API_RATES = {
+  "claude-opus-5-5": { input: 4, output: 20, cache_read: 0.2, cache_write_5m: 5, cache_write_1h: 8 },
+  "claude-sonnet-5-5": { input: 2, output: 10, cache_read: 0.1, cache_write_5m: 2.5, cache_write_1h: 4 },
+  "claude-fable-5-2": { input: 8, output: 40, cache_read: 0.2, cache_write_5m: 10, cache_write_1h: 16 },
+  "claude-opus-5": { input: 5, output: 25, cache_read: 0.5, cache_write_5m: 6.25, cache_write_1h: 10 },
+  "claude-sonnet-5": { input: 2, output: 10, cache_read: 0.2, cache_write_5m: 2.5, cache_write_1h: 4 },
+  "claude-fable-5-1": { input: 10, output: 50, cache_read: 0.25, cache_write_5m: 12.5, cache_write_1h: 20 },
+  "gpt-6-sol": { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 },
+  "gpt-6.1-sol": { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 },
+  "gpt-6.2-sol": { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 },
+  "gpt-6-astra": { input: 10, output: 50, cache_read: 1, cache_write: 12.5 },
+  "gpt-6.2-astra": { input: 10, output: 50, cache_read: 1, cache_write: 12.5 },
+  "gpt-6-luna": { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125 },
+  "gemini-4-carbon": { input: 4, output: 20, cache_read: 0.2, cache_write: 4 },
+  "gemini-4-neon": { input: 3, output: 15, cache_read: 0.15, cache_write: 3 },
+  "gemini-4-hydrogen": { input: 1.5, output: 7.5, cache_read: 0.075, cache_write: 1.5 },
+};
+const DEFAULT_RATE_OBJS = new Set(Object.values(DEFAULT_API_RATES));
+
+// Whole-request repricing above a model's long-context threshold: GPT-6 Sol/Astra/Luna 2x input-side and
+// 1.5x output above 272k; Claude Haiku 5x on every token category above 100k.
+function longContextMultipliers(model, ctxTok) {
+  const m = String(model || "").toLowerCase();
+  if (/gpt-6(?:\.\d+)?-(?:sol|astra|luna)/.test(m) && ctxTok > 272_000) return { inMult: 2.0, outMult: 1.5 };
+  if (m.includes("haiku") && ctxTok > 100_000) return { inMult: 5.0, outMult: 5.0 };
+  return { inMult: 1.0, outMult: 1.0 };
+}
 
 function classifyBenchCall(text) {
   if (!text || !BENCH_CALL_RE.test(text)) return null;
@@ -240,15 +318,15 @@ function appendEventFast(event) {
 // --- Pricing Table (rates.json: USD per 1M tokens) ---
 
 function loadRatesConfig(store) {
-  if (!existsSync(store.ratesPath)) return { models: {}, quota_weights: DEFAULT_QUOTA_WEIGHTS };
+  if (!existsSync(store.ratesPath)) return { models: { ...DEFAULT_API_RATES }, quota_weights: DEFAULT_QUOTA_WEIGHTS };
   try {
     const raw = JSON.parse(readFileSync(store.ratesPath, "utf8"));
     return {
-      models: raw.models || raw || {},
+      models: { ...DEFAULT_API_RATES, ...(raw.models || {}) },
       quota_weights: { ...DEFAULT_QUOTA_WEIGHTS, ...(raw.quota_weights || {}) },
     };
   } catch {
-    return { models: {}, quota_weights: DEFAULT_QUOTA_WEIGHTS };
+    return { models: { ...DEFAULT_API_RATES }, quota_weights: DEFAULT_QUOTA_WEIGHTS };
   }
 }
 
@@ -271,15 +349,7 @@ function computeQuotaFeuProxy(turn, quotaWeights = DEFAULT_QUOTA_WEIGHTS) {
     : (cw5m + cwRem) * 1.25 + cw1h * 2.0;
 
   const ctxTok = (turn.input_tokens || 0) + (turn.cache_read_tokens || 0) + (turn.cache_write_tokens || 0);
-  let inCliff = 1.0;
-  let outCliff = 1.0;
-  if (/gpt-6\.2|gpt-6-(?:astra|sol)/.test(m) && ctxTok > 272_000) {
-    inCliff = 2.0;
-    outCliff = 1.5;
-  } else if (m.includes("haiku") && ctxTok > 100_000) {
-    inCliff = 5.0;
-    outCliff = 5.0;
-  }
+  const { inMult: inCliff, outMult: outCliff } = longContextMultipliers(m, ctxTok);
 
   const weightedTok =
     ((turn.input_tokens || 0) * 1.0 + (turn.cache_read_tokens || 0) * cacheReadMult + cacheWriteWeighted) * inCliff +
@@ -319,16 +389,18 @@ function estimateTurnCostUsd(turn, rates) {
   const outTok = turn.output_tokens || 0;
   const thinkTok = turn.thinking_tokens || 0;
   const extraThink = turn.harness === "codex" && thinkTok > outTok ? thinkTok - outTok : 0;
+  const ctxTok = (turn.input_tokens || 0) + (turn.cache_read_tokens || 0) + (turn.cache_write_tokens || 0);
+  const { inMult, outMult } = longContextMultipliers(turn.model, ctxTok);
 
   const usd =
-    ((turn.input_tokens || 0) * inputRate +
+    (((turn.input_tokens || 0) * inputRate +
       (turn.cache_read_tokens || 0) * cacheReadRate +
       (cw5m + cwRem) * cacheWrite5mRate +
-      cw1h * cacheWrite1hRate +
-      outTok * outputRate +
-      extraThink * thinkingRate) /
+      cw1h * cacheWrite1hRate) *
+      inMult +
+      (outTok * outputRate + extraThink * thinkingRate) * outMult) /
     1_000_000;
-  return { cost: Math.round(usd * 1_000_000) / 1_000_000, source: "rates_json" };
+  return { cost: Math.round(usd * 1_000_000) / 1_000_000, source: DEFAULT_RATE_OBJS.has(r) ? "list_price" : "rates_json" };
 }
 
 // --- SQLite Schema & Incremental Sync ---
@@ -419,7 +491,10 @@ CREATE TABLE IF NOT EXISTS tasks (
   note TEXT,
   source_file TEXT,
   base_sha TEXT,
-  rework_within_14d INTEGER
+  rework_within_14d INTEGER,
+  gate_status TEXT,
+  gate_failures TEXT,
+  gate_override_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS llm_turns (
@@ -615,6 +690,9 @@ function ensureColumn(db, table, col, ddl) {
 function migrateSchema(db) {
   ensureColumn(db, "tasks", "base_sha", "TEXT");
   ensureColumn(db, "tasks", "rework_within_14d", "INTEGER");
+  ensureColumn(db, "tasks", "gate_status", "TEXT");
+  ensureColumn(db, "tasks", "gate_failures", "TEXT");
+  ensureColumn(db, "tasks", "gate_override_reason", "TEXT");
   ensureColumn(db, "llm_turns", "origin", "TEXT");
   ensureColumn(db, "llm_turns", "bench_call_kind", "TEXT");
   ensureColumn(db, "llm_turns", "rate_limit_primary_pct", "REAL");
@@ -712,7 +790,8 @@ function ingestEventIntoDb(db, ev, sourceName) {
         driver_turns, worker_turns,
         driver_input_tokens, driver_cached_tokens, driver_output_tokens,
         worker_input_tokens, worker_cached_tokens, worker_output_tokens,
-        estimated_cost_usd, tags_json, note, source_file, base_sha, rework_within_14d
+        estimated_cost_usd, tags_json, note, source_file, base_sha, rework_within_14d,
+        gate_status, gate_failures, gate_override_reason
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?,
@@ -725,7 +804,8 @@ function ingestEventIntoDb(db, ev, sourceName) {
         ?, ?,
         ?, ?, ?,
         ?, ?, ?,
-        ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?
       )
     `).run(
       ev.event_id,
@@ -774,6 +854,9 @@ function ingestEventIntoDb(db, ev, sourceName) {
       sourceName,
       ev.base_sha || null,
       boolToInt(ev.rework_within_14d),
+      ev.gate_status || null,
+      ev.gate_failures || null,
+      ev.gate_override_reason || null,
     );
   } else if (ev.kind === "llm_turn") {
     db.prepare(`
@@ -1083,12 +1166,22 @@ function cmpKey(relPath) {
   return IS_WINDOWS ? clean.toLowerCase() : clean;
 }
 
+// Glob tokens: `**/` any directories, `**` anything, `*` within one segment, `?` one character.
+function globToRe(glob) {
+  const src = glob
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*\*\/|\*\*|\*|\?/g, (t) => (t === "**/" ? "(?:.*/)?" : t === "**" ? ".*" : t === "*" ? "[^/]*" : "[^/]"));
+  return new RegExp(`^${src}$`);
+}
+
 function matchesAllowlist(relPath, allowlist) {
   const key = cmpKey(relPath);
   for (const entry of allowlist) {
     const a = cmpKey(entry);
     if (a.endsWith("/")) {
       if (key.startsWith(a)) return true;
+    } else if (/[*?]/.test(a)) {
+      if (globToRe(a).test(key)) return true;
     } else if (key === a) {
       return true;
     }
@@ -1215,24 +1308,26 @@ function scanDiffForForbidden(diffText) {
   const hits = [];
   let currentFile = "";
   let lineNum = 0;
+  let prevBody = "";
   for (const line of diffText.split(/\r?\n/)) {
     if (line.startsWith("+++ b/")) {
       currentFile = line.slice(6).replace(/\\/g, "/");
+      prevBody = "";
       continue;
     }
     const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
     if (hunk) {
       lineNum = Number(hunk[1]) - 1;
+      prevBody = "";
       continue;
     }
     if (line.startsWith("+") && !line.startsWith("+++")) {
       lineNum++;
       const body = line.slice(1);
-      for (const rule of FORBIDDEN_RULES) {
-        if (rule.re.test(body)) {
-          hits.push({ file: currentFile, line: lineNum, rule: rule.id, snippet: body.trim().slice(0, 100) });
-        }
+      for (const rule of forbiddenRuleHits(currentFile, body, prevBody)) {
+        hits.push({ file: currentFile, line: lineNum, rule, snippet: body.trim().slice(0, 100) });
       }
+      prevBody = body;
     }
   }
   return hits;
@@ -1246,11 +1341,10 @@ function scanFileForForbidden(relPath, absPath) {
   if (buf.includes(0)) return [];
   const hits = [];
   const lines = buf.toString("utf8").split(/\r?\n/);
+  const file = relPath.replace(/\\/g, "/");
   for (let i = 0; i < lines.length; i++) {
-    for (const rule of FORBIDDEN_RULES) {
-      if (rule.re.test(lines[i])) {
-        hits.push({ file: relPath, line: i + 1, rule: rule.id, snippet: lines[i].trim().slice(0, 100) });
-      }
+    for (const rule of forbiddenRuleHits(file, lines[i], i > 0 ? lines[i - 1] : "")) {
+      hits.push({ file: relPath, line: i + 1, rule, snippet: lines[i].trim().slice(0, 100) });
     }
   }
   return hits;
@@ -1287,6 +1381,7 @@ function projectFromCwd(cwd) {
 function parseClaudeFile(filePath, sinceMs) {
   const fullText = readFileSync(filePath, "utf8");
   const lines = fullText.split(/\r?\n/);
+  const headerRunId = findWorkerRunHeader(lines);
   const byMsgId = new Map();
   let fallbackSession = path.basename(filePath, ".jsonl");
   let fallbackCwd = null;
@@ -1392,6 +1487,7 @@ function parseClaudeFile(filePath, sinceMs) {
         is_bench_overhead: isBench,
         bench_call_kind: isBench ? mergedKind || "telemetry" : null,
         explicit_run_id: prev?.explicit_run_id || explicitRunId || null,
+      header_run_id: headerRunId,
       });
     }
   }
@@ -1400,6 +1496,7 @@ function parseClaudeFile(filePath, sinceMs) {
 
 function parseCodexFile(filePath, sinceMs) {
   const lines = readFileSync(filePath, "utf8").split(/\r?\n/);
+  const headerRunId = findWorkerRunHeader(lines);
   let sessionId = path.basename(filePath, ".jsonl");
   let cwd = null;
   let model = null;
@@ -1569,6 +1666,7 @@ function parseCodexFile(filePath, sinceMs) {
         rate_limit_primary_pct: rlPrimary,
         rate_limit_secondary_pct: rlSecondary,
         explicit_run_id: pendingRunId || null,
+      header_run_id: headerRunId,
       });
       pendingTools = [];
       pendingBench = 0;
@@ -1678,6 +1776,7 @@ function inferProjectFromAgyToolCalls(toolCalls, knownRepoRoots = [], gitRootCac
 
 function parseAntigravityFile(filePath, sinceMs, { knownRepoRoots = [], gitRootCache = new Map() } = {}) {
   const lines = readFileSync(filePath, "utf8").split(/\r?\n/);
+  const headerRunId = findWorkerRunHeader(lines);
   const norm = filePath.replace(/\\/g, "/");
   const mConv = /\/brain\/([^/]+)\/\.system_generated\/logs\/transcript\.jsonl$/i.exec(norm);
   const sessionId = mConv ? mConv[1] : path.basename(path.dirname(filePath));
@@ -1759,6 +1858,7 @@ function parseAntigravityFile(filePath, sinceMs, { knownRepoRoots = [], gitRootC
       is_bench_overhead: isBench,
       bench_call_kind: isBench ? benchKind || "telemetry" : null,
       explicit_run_id: explicitRunId || null,
+      header_run_id: headerRunId,
     });
   }
 
@@ -1797,6 +1897,12 @@ function matchTurnToTaskRun(turn, taskWindows) {
   }
   const tsMs = Date.parse(turn.timestamp);
   if (!Number.isFinite(tsMs)) return { matched_run_id: null, role_in_run: "standalone" };
+  // 2. A worker transcript's run header wins over the timestamp heuristic; the window check rejects stale headers
+  //    (e.g. a brief quoted in a later thread's handoff summary).
+  if (turn.header_run_id) {
+    const w = taskWindows.find((x) => x.run_id === turn.header_run_id);
+    if (w && tsMs >= w.startMs - 2000 && tsMs <= w.endMs + 2000) return { matched_run_id: w.run_id, role_in_run: "worker" };
+  }
 
   const candidates = [];
   for (const w of taskWindows) {
@@ -2146,20 +2252,31 @@ function cmdAudit(flags) {
   snap.auditResult = auditResult;
   writeFileSync(snapshotPath, JSON.stringify(snap, null, 2) + "\n", "utf8");
 
-  let recordedEventId = null;
-  if (flags.record) {
-    const rec = cmdRecord({ ...flags, run: runId, cwd: repoRoot });
-    recordedEventId = rec.eventId || null;
-  }
+  let rec = null;
+  if (flags.record) rec = cmdRecord({ ...flags, run: runId, cwd: repoRoot });
 
   return {
-    ok: true,
+    ok: !rec || rec.ok,
+    ...(rec && !rec.ok ? { error: rec.error } : {}),
     runId,
     mode: snap.mode,
     baseSha: snap.baseSha,
-    recordedEventId,
+    recordedEventId: rec?.eventId || null,
+    gateStatus: rec?.gateStatus ?? null,
     ...auditResult,
   };
+}
+
+// Audit findings that stop a run from being recorded as plainly "accepted".
+function auditGateFailures(audit, outcome) {
+  if (!audit) return [];
+  const f = [];
+  if (audit.outOfAllowlist?.length) f.push(`out_of_allowlist:${audit.outOfAllowlist.length}`);
+  if (audit.oracleTampered?.length) f.push(`oracle_tampered:${audit.oracleTampered.length}`);
+  if (audit.indexMutated) f.push("index_mutated");
+  if (audit.forbiddenHits?.length) f.push(`forbidden:${audit.forbiddenHits.length}`);
+  if (outcome === "step0_stop" && audit.filesChangedCount > 0) f.push(`step0_edits:${audit.filesChangedCount}`);
+  return f;
 }
 
 function cmdRecord(flags) {
@@ -2198,6 +2315,17 @@ function cmdRecord(flags) {
   const audit = snap?.auditResult || null;
   const mode = flags.mode || snap?.mode || "inline";
   const outcome = flags.outcome || (audit ? (audit.passGates ? "accepted" : "review_rejected") : "accepted");
+
+  const gateFailures = auditGateFailures(audit, outcome);
+  const overrideReason = typeof flags.override === "string" ? flags.override.trim() : "";
+  if (gateFailures.length && outcome === "accepted" && !overrideReason) {
+    return {
+      ok: false,
+      error: `Gates failed (${gateFailures.join(", ")}): record the real outcome, or keep 'accepted' with --override "<reason>"`,
+      gateFailures,
+    };
+  }
+  const gateStatus = !audit ? null : !gateFailures.length ? "pass" : outcome === "accepted" ? "overridden" : "blocked";
 
   const project =
     flags.project ||
@@ -2254,12 +2382,16 @@ function cmdRecord(flags) {
     worker_output_tokens: parseOptionalInt(flags["worker-out"]),
     estimated_cost_usd: parseOptionalFloat(flags["cost-usd"]),
     base_sha: snap?.baseSha || flags["base-sha"] || null,
+    gate_status: gateStatus,
+    gate_failures: gateFailures.length ? gateFailures.join(",") : null,
+    gate_override_reason: gateStatus === "overridden" ? overrideReason : null,
     tags: parseCsv(flags.tags),
     note: flags.note || null,
   });
 
   return {
     ok: true,
+    gateStatus,
     eventId: payload.event_id,
     runId: payload.run_id,
     project: payload.project,
@@ -2979,7 +3111,7 @@ function cmdHarvest(flags) {
         const match = matchTurnToTaskRun(turn, taskWindows);
         const priced = estimateTurnCostUsd(turn, rates);
         const quotaFeu = computeQuotaFeuProxy(turn, quotaWeights);
-        const { explicit_run_id: _dropRunHint, ...cleanTurn } = turn;
+        const { explicit_run_id: _dropRunHint, header_run_id: _dropHeader, ...cleanTurn } = turn;
         const record = {
           schema_version: SCHEMA_VERSION,
           ...cleanTurn,
@@ -3200,7 +3332,7 @@ function summarizeTasks(tasks) {
   const escalations = tasks.filter((t) => t.outcome === "escalated_inline" || (t.strikes_write || 0) > 0).length;
   const providerErrors = tasks.filter((t) => t.outcome === "provider_error").length;
   const rescuedProviderErrors = builds.filter(
-    (t) => t.outcome === "provider_error" && (t.files_changed || 0) > 0 && t.oracle_passed === 1,
+    (t) => t.outcome === "provider_error" && (t.files_changed || 0) > 0 && t.oracle_passed === 1 && t.gate_status !== "blocked",
   ).length;
 
   // Write builds = builds where the worker actually attempted edits (excludes zero-write Step-0 stops & escalations)
@@ -3212,14 +3344,25 @@ function summarizeTasks(tasks) {
       t.outcome === "review_rejected",
   );
   const writeBuildsPassed = writeBuilds.filter(
-    (t) => t.outcome === "accepted" || (t.outcome === "provider_error" && t.oracle_passed === 1),
+    (t) => t.outcome === "accepted" || (t.outcome === "provider_error" && t.oracle_passed === 1 && t.gate_status !== "blocked"),
   ).length;
   const writeQualityCI = wilsonCI(writeBuildsPassed, writeBuilds.length);
   const dispatchGreenCI = wilsonCI(buildFirstPass, builds.length);
 
-  const allowlistViolations = tasks.reduce((s, t) => s + (t.allowlist_violations || 0), 0);
+  // Gate metrics count runs, not flagged files/lines: one vendored tree can flag thousands of paths.
+  const allowlistViolations = tasks.filter((t) => t.allowlist_violations > 0).length;
   const oracleTampers = tasks.filter((t) => t.oracle_tampered).length;
-  const forbiddenCatches = tasks.reduce((s, t) => s + (t.forbidden_hits || 0), 0);
+  const forbiddenCatches = tasks.filter((t) => t.forbidden_hits > 0).length;
+  const isGateFlagged = (t) =>
+    t.allowlist_violations > 0 ||
+    t.oracle_tampered ||
+    t.forbidden_hits > 0 ||
+    t.index_mutated ||
+    t.gate_status === "blocked" ||
+    t.gate_status === "overridden";
+  const gateFlaggedRuns = tasks.filter(isGateFlagged).length;
+  const acceptedDespiteFlags = tasks.filter((t) => isGateFlagged(t) && t.outcome === "accepted").length;
+  const gateOverrides = tasks.filter((t) => t.gate_status === "overridden").length;
   const unresolvedDoubts = tasks.filter((t) => t.unresolved_doubts).length;
 
   const annotatedReg = tasks.filter((t) => t.regression === 0 || t.regression === 1);
@@ -3236,7 +3379,10 @@ function summarizeTasks(tasks) {
     .filter((x) => x > 0)
     .sort((a, b) => a - b);
 
-  const acceptedTasks = tasks.filter((t) => t.outcome === "accepted" || (t.outcome === "provider_error" && t.oracle_passed === 1));
+  // North-star denominator: a run that only passed via --override or a flagged gate is not a clean accepted task.
+  const acceptedTasks = tasks.filter(
+    (t) => !isGateFlagged(t) && (t.outcome === "accepted" || (t.outcome === "provider_error" && t.oracle_passed === 1)),
+  );
   const driverTokPerAccepted = acceptedTasks
     .map((t) => t.harvested_driver_tokens)
     .filter((x) => typeof x === "number" && x > 0)
@@ -3269,6 +3415,9 @@ function summarizeTasks(tasks) {
     allowlistViolations,
     oracleTampers,
     forbiddenCatches,
+    gateFlaggedRuns,
+    acceptedDespiteFlags,
+    gateOverrides,
     unresolvedDoubts,
     regressionsCount: regressions,
     regressionAnnotatedCount: annotatedReg.length,
@@ -3470,11 +3619,11 @@ function buildDiagnostics(overall, usage, byWorker, byTaskKind) {
       message: `${overall.providerErrors} upstream provider error(s) observed (${overall.rescuedProviderErrors} rescued via audit). Enforce the 25-turn worker cap and chunk by testable behavior.`,
     });
   }
-  if (overall.allowlistViolations > 0 || overall.oracleTampers > 0 || overall.forbiddenCatches > 0) {
+  if (overall.gateFlaggedRuns > 0) {
     notes.push({
-      severity: "alert",
+      severity: overall.acceptedDespiteFlags > overall.gateOverrides ? "alert" : "info",
       code: "gate-catches",
-      message: `Safety gates caught ${overall.allowlistViolations} allowlist violation(s), ${overall.oracleTampers} oracle tamper(s), and ${overall.forbiddenCatches} forbidden-move hit(s).`,
+      message: `Gates flagged ${overall.gateFlaggedRuns} run(s) (allowlist ${overall.allowlistViolations}, oracle tamper ${overall.oracleTampers}, forbidden ${overall.forbiddenCatches}); ${overall.acceptedDespiteFlags} were still accepted, ${overall.gateOverrides} with a recorded --override reason.`,
     });
   }
   for (const [worker, stats] of Object.entries(byWorker)) {
@@ -3653,7 +3802,7 @@ function renderText(r) {
       `/surg Tasks: inline=${o.byMode.inline || 0} | probe=${o.byMode.probe || 0} | build=${o.byMode.build || 0} | write_qual=${wqStr} | dispatch_green=${fmtPct(o.buildFirstPassPct)} | step0_catch=${o.step0StopsCount} | rescued=${o.rescuedProviderErrors} | med=${fmtMs(o.medianDurationMs)}`,
     );
     out.push(
-      `Safety Gates: allowlist=${o.allowlistViolations} | oracle_tamper=${o.oracleTampers} | forbidden=${o.forbiddenCatches} | doubts=${o.unresolvedDoubts} | rework_14d=${o.reworkCheckedCount ? `${o.reworkHits}/${o.reworkCheckedCount}` : "—"}`,
+      `Safety Gates (runs): flagged=${o.gateFlaggedRuns} [allowlist=${o.allowlistViolations} | oracle_tamper=${o.oracleTampers} | forbidden=${o.forbiddenCatches}] | accepted_despite_flags=${o.acceptedDespiteFlags} (override=${o.gateOverrides}) | doubts=${o.unresolvedDoubts} | rework_14d=${o.reworkCheckedCount ? `${o.reworkHits}/${o.reworkCheckedCount}` : "—"}`,
     );
   }
 
@@ -3866,7 +4015,7 @@ function renderHtml(r) {
     <div class="kpi"><div class="l">Net Est. Cost</div><div class="v">${fmtUsd(u.net.pricedTurns ? u.net.costUsd : null)}</div></div>
     <div class="kpi"><div class="l">/surg Tasks</div><div class="v">${o.total}</div></div>
     <div class="kpi"><div class="l">Build 1st-Pass</div><div class="v">${fmtPct(o.buildFirstPassPct)}</div></div>
-    <div class="kpi"><div class="l">Gate Catches</div><div class="v">${o.allowlistViolations + o.oracleTampers + o.forbiddenCatches}</div></div>
+    <div class="kpi"><div class="l">Gate-Flagged Runs</div><div class="v">${o.gateFlaggedRuns}</div></div>
     <div class="kpi"><div class="l">Median CLI Runtime</div><div class="v">${fmtMs(o.medianToolOverheadMs)}</div></div>
   </div>
   <section class="card"><h2>Tuning Diagnostics</h2><ul class="diag">${diagHtml}</ul></section>
@@ -3989,7 +4138,7 @@ function cmdAdvise(flags) {
   const workerArms = [];
   for (const [workerKey, s] of Object.entries(r.byWorker)) {
     const ci = s.writeQualityCI;
-    const safetyClean = s.allowlistViolations + s.oracleTampers + s.forbiddenCatches === 0;
+    const safetyClean = s.gateFlaggedRuns === 0;
     const verdict = !ci.sufficient
       ? "insufficient_n"
       : !safetyClean
@@ -4092,7 +4241,7 @@ function cmdAdvise(flags) {
     recommendations.push({
       category: "quota_balance",
       confidence: "high",
-      action: `Gemini 4 Carbon accounts for ${sharePct}% of Antigravity quota-weighted FEU (~3x quota weight). Shift Antigravity traffic to Neon/Hydrogen (1x) and route frontier work to Opus 5.5 or GPT-6.2 Astra.`,
+      action: `Gemini 4 Carbon accounts for ${sharePct}% of Antigravity quota-weighted FEU (weight 3.0 = ~4x Neon, ~8x Hydrogen). Shift Antigravity traffic to Neon/Hydrogen and route frontier work to Opus 5.5 or GPT-6.2 Astra.`,
     });
   }
 
@@ -4162,7 +4311,7 @@ function cmdEvolve(flags) {
     reworkCI: s.reworkCI,
     medianDriverTokens: s.medianDriverTokensPerAccepted,
     medianWorkerTokens: s.medianWorkerTokensPerAccepted,
-    safetyViolations: s.allowlistViolations + s.oracleTampers + s.forbiddenCatches,
+    safetyViolations: s.gateFlaggedRuns,
   }));
 
   const proposals = [];
@@ -4192,7 +4341,7 @@ function cmdEvolve(flags) {
     proposals.push({
       id: "prop-carbon-quota",
       priority: "P1",
-      evidence: `Gemini 4 Carbon consumed ${Math.round((agyCarbonFeuEv / agyTotalFeuEv) * 1000) / 10}% of Antigravity quota-weighted FEU (~3x quota weight).`,
+      evidence: `Gemini 4 Carbon consumed ${Math.round((agyCarbonFeuEv / agyTotalFeuEv) * 1000) / 10}% of Antigravity quota-weighted FEU (weight 3.0 = ~4x Neon, ~8x Hydrogen).`,
       action: "Prefer Gemini 4 Neon/Hydrogen (1x) on Antigravity and keep frontier work on Claude Opus 5.5 or GPT-6.2 Astra.",
       safeToAutoApply: false,
     });
@@ -4317,7 +4466,7 @@ function cmdStats(flags) {
       reworkCI: r.overall.reworkCI,
       medianDriverTokensPerAccepted: r.overall.medianDriverTokensPerAccepted,
       medianWorkerTokensPerAccepted: r.overall.medianWorkerTokensPerAccepted,
-      safetyViolations: r.overall.allowlistViolations + r.overall.oracleTampers + r.overall.forbiddenCatches,
+      safetyViolations: r.overall.gateFlaggedRuns,
     },
     pools,
     groups: Object.fromEntries(
@@ -4351,7 +4500,7 @@ function cmdStats(flags) {
     `=== /surg Statistical Health & Per-Pool Stats (${r.generatedAt}) ===`,
     `Write-Build Quality: ${fmtCI(o.writeQualityCI)} (n=${o.writeBuilds}, rescued=${o.rescuedProviderErrors})`,
     `Dispatch-to-Green:   ${fmtCI(o.dispatchGreenCI)} (Step-0 spec catches=${o.step0SpecCatches}, provider drops=${o.providerErrors})`,
-    `14-Day Rework Rate:  ${fmtCI(o.reworkCI)} | Safety Violations: ${o.safetyViolations}`,
+    `14-Day Rework Rate:  ${fmtCI(o.reworkCI)} | Gate-Flagged Runs: ${o.safetyViolations}`,
     `Median Tokens / Accepted Task: driver=${fmtTok(o.medianDriverTokensPerAccepted)} | worker=${fmtTok(o.medianWorkerTokensPerAccepted)}`,
     ``,
     `-- Per-Pool Usage (Primary Quota View) --`,
@@ -4620,7 +4769,7 @@ function cmdMaintain(flags) {
       writeBuilds: report.overall.writeBuildsCount,
       writeQualityCI: report.overall.writeQualityCI,
       reworkCI: report.overall.reworkCI,
-      safetyViolations: report.overall.allowlistViolations + report.overall.oracleTampers + report.overall.forbiddenCatches,
+      safetyViolations: report.overall.gateFlaggedRuns,
       medianDriverTokens: report.overall.medianDriverTokensPerAccepted,
       medianWorkerTokens: report.overall.medianWorkerTokensPerAccepted,
       overheadPct: report.usage.benchOverheadTokenPct,
@@ -4655,7 +4804,7 @@ function cmdMaintain(flags) {
     `=== /surg Maintenance Digest (${payload.generatedAt}) ===`,
     `Harvest:  ${harvest.skipped ? "skipped" : `+${harvest.newTurnsWritten || 0} new turns across ${harvest.filesScanned || 0} log(s) (${harvest.totalShards || 0} shards)`}`,
     `Rework:   ${rework.skipped ? `skipped (${rework.reason})` : `${rework.reworkedCount}/${rework.checkedCount} reworked (${rework.project}, ${rework.windowDays}d)`}`,
-    `Quality:  write=${fmtCI(o.writeQualityCI)} | safety_violations=${o.safetyViolations} | overhead=${o.overheadPct}%`,
+    `Quality:  write=${fmtCI(o.writeQualityCI)} | gate_flagged_runs=${o.safetyViolations} | overhead=${o.overheadPct}%`,
     `Medians:  driver=${fmtTok(o.medianDriverTokens)} | worker=${fmtTok(o.medianWorkerTokens)} | routing=${payload.routingConfidence} | lessons=${payload.activeLessonsCount}`,
     ``,
     `-- Pools --`,
@@ -4725,7 +4874,7 @@ function cmdDoctor() {
 }
 
 function printHelp() {
-  process.stdout.write(`surg-bench v3.2 — Zero-overhead git/oracle gates + 1-command offline maintenance & 3-harness telemetry
+  process.stdout.write(`surg-bench v3.3 — Zero-overhead git/oracle gates + 1-command offline maintenance & 3-harness telemetry
 
 Simple Offline Command (Run Weekly or Anytime):
   maintain      [--sync] [--archive-before YYYY-MM] [--drive-dir <dir>] [--prune] [--since 30d] [--format text|json]

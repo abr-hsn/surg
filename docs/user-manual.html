@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>surg v3.2 — User Manual</title>
+  <title>surg v3.3 — User Manual</title>
   <style>
     :root {
       --bg: #f8fafc;
@@ -465,7 +465,7 @@
   <div class="layout">
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-title">surg <span class="badge">v3.2</span></div>
+        <div class="brand-title">surg <span class="badge">v3.3</span></div>
         <button class="theme-btn" id="themeToggle" type="button" title="Toggle Light/Dark">Theme</button>
       </div>
       <nav aria-label="Manual sections">
@@ -492,7 +492,7 @@
     <main>
       <header class="hero">
         <span class="badge">Standalone Tool · Zero External Dependencies · Node 24+</span>
-        <h1>surg v3.2 User Manual</h1>
+        <h1>surg v3.3 User Manual</h1>
         <p>
           Get frontier-level engineering quality while multiplying how much real work fits inside your AI coding quotas
           (<strong>Antigravity</strong>, <strong>Claude</strong>, and <strong>Codex</strong> — whether you use <strong>one</strong> provider or all <strong>three</strong>).
@@ -659,7 +659,7 @@ node "D:/06-ABR/DEV/surg/skills/surg/scripts/surg-bench.mjs" doctor</code></pre>
                 <td><strong>2 or 3 providers</strong><br>(e.g. Antigravity + Codex + Claude)</td>
                 <td><code>multi-pool</code></td>
                 <td>Picks a <strong>different quota pool</strong> than your Driver so 5-hour caps never collide (<code>hydrogen@high</code>, <code>sonnet@high</code>, or <code>sol@high</code>).</td>
-                <td>1 failed write retries once on a <strong>different model family</strong>. High-risk diffs get a <strong>cross-family</strong> strong Judge (<code>opus@high</code> or <code>astra@high</code>).</td>
+                <td>1 failed write retries once on a <strong>different model family</strong>. High-risk diffs get a <strong>cross-family</strong> strong Judge (<code>opus@high</code> over Codex/Gemini diffs, <code>sol@medium</code> over Claude/Gemini diffs).</td>
               </tr>
               <tr>
                 <td><strong>Claude only</strong></td>
@@ -671,12 +671,12 @@ node "D:/06-ABR/DEV/surg/skills/surg/scripts/surg-bench.mjs" doctor</code></pre>
                 <td><strong>Codex only</strong></td>
                 <td><code>single-pool (codex)</code></td>
                 <td>Driver <code>astra@high</code> → Worker <code>sol@medium|high</code> (<code>gpt-6-luna</code> for light probes).</td>
-                <td>Skips cross-family retry. Judge runs fresh-context <code>astra@high</code> over <code>sol</code> diffs.</td>
+                <td>Skips cross-family retry. Judge runs fresh-context <code>sol@medium</code> over <code>sol</code> diffs (<code>astra@high</code> is a dominated reviewer).</td>
               </tr>
               <tr>
                 <td><strong>Antigravity only</strong></td>
                 <td><code>single-pool (antigravity)</code></td>
-                <td>Driver <code>neon@high</code> → Worker <code>hydrogen@medium|high</code> (<code>carbon</code> avoided — ~3× quota weight).</td>
+                <td>Driver <code>neon@high</code> → Worker <code>hydrogen@medium|high</code> (<code>carbon</code> avoided — ~4× Neon / ~8× Hydrogen quota weight).</td>
                 <td>Skips cross-family retry. Judge runs fresh-context <code>neon@high</code> over <code>hydrogen</code> diffs.</td>
               </tr>
             </tbody>

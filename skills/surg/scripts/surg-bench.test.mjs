@@ -1078,3 +1078,202 @@ describe("surg-bench v2.0 regression fixes, clipped oracle, capsule, lessons, re
     assert.match(bloatRec.action, /75k median on Turn 1/);
   });
 });
+
+describe("surg-bench v3.2 audit follow-ups", () => {
+  it("matches glob allowlists and refuses to record gate-failing runs as accepted without --override", () => {
+    const store = makeTmp("surg-gates-");
+    const env = { SURG_DATA_DIR: store };
+    const repo = initGitRepo();
+
+    const b1 = JSON.parse(
+      runCli(["baseline", "--mode", "build", "--allow", "vendor/**,src/app.js", "--oracle", "src/oracle.test.js", "--cwd", repo], env).stdout,
+    );
+    assert.equal(b1.ok, true);
+    mkdirSync(path.join(repo, "vendor", "qt", "bin"), { recursive: true });
+    writeFileSync(path.join(repo, "vendor", "qt", "bin", "tool.txt"), "vendored\n", "utf8");
+    writeFileSync(path.join(repo, "src", "app.js"), "export function add(a, b) {\n  return b + a;\n}\n", "utf8");
+    const a1 = JSON.parse(runCli(["audit", "--run", b1.runId], env).stdout);
+    assert.deepEqual(a1.outOfAllowlist, [], "vendor/** must cover nested files");
+
+    writeFileSync(path.join(repo, "src", "other.js"), "export const y = 2;\n", "utf8");
+    const refused = JSON.parse(runCli(["audit", "--run", b1.runId, "--record", "--outcome", "accepted"], env).stdout);
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /Gates failed \(out_of_allowlist:1\)/);
+    assert.equal(refused.recordedEventId, null);
+
+    const overridden = JSON.parse(
+      runCli(["audit", "--run", b1.runId, "--record", "--outcome", "accepted", "--override", "user asked for other.js"], env).stdout,
+    );
+    assert.equal(overridden.ok, true);
+    assert.equal(overridden.gateStatus, "overridden");
+    rmSync(path.join(repo, "src", "other.js"));
+    rmSync(path.join(repo, "vendor"), { recursive: true, force: true });
+    runGit(["checkout", "--", "src/app.js"], repo);
+
+    const b2 = JSON.parse(runCli(["baseline", "--mode", "build", "--allow", "src/app.js", "--cwd", repo], env).stdout);
+    writeFileSync(path.join(repo, "src", "app.js"), "export const changed = true;\n", "utf8");
+    const s0 = JSON.parse(runCli(["audit", "--run", b2.runId, "--record", "--outcome", "step0_stop"], env).stdout);
+    assert.equal(s0.ok, true);
+    assert.equal(s0.gateStatus, "blocked", "a step0_stop that edited files breaks the zero-edit contract");
+
+    const rows = JSON.parse(runCli(["sql", "SELECT outcome, gate_status, gate_failures, gate_override_reason FROM tasks ORDER BY timestamp"], env).stdout).rows;
+    assert.deepEqual(
+      rows.map((r) => [r.outcome, r.gate_status, r.gate_failures, r.gate_override_reason]),
+      [
+        ["accepted", "overridden", "out_of_allowlist:1", "user asked for other.js"],
+        ["step0_stop", "blocked", "step0_edits:1", null],
+      ],
+    );
+    const rep = JSON.parse(runCli(["report", "--format", "json"], env).stdout);
+    assert.equal(rep.overall.gateFlaggedRuns, 2);
+    assert.equal(rep.overall.acceptedDespiteFlags, 1);
+    assert.equal(rep.overall.gateOverrides, 1);
+    assert.equal(rep.overall.allowlistViolations, 1, "gate metrics count runs, not files");
+  });
+
+  it("flags exit calls in tests, test-runner branches in production code, and Python except/pass swallows", () => {
+    const store = makeTmp("surg-hacks-");
+    const env = { SURG_DATA_DIR: store };
+    const repo = initGitRepo();
+    writeFileSync(path.join(repo, "src", "calc.py"), "def f():\n    return 1\n", "utf8");
+    runGit(["add", "."], repo);
+    runGit(["commit", "-q", "-m", "py"], repo);
+
+    const b = JSON.parse(runCli(["baseline", "--mode", "build", "--allow", "src/**,tests/**", "--cwd", repo], env).stdout);
+    mkdirSync(path.join(repo, "tests"), { recursive: true });
+    writeFileSync(path.join(repo, "tests", "calc.test.js"), "test('x', () => {});\nprocess.exit(0);\n", "utf8");
+    writeFileSync(path.join(repo, "tests", "env.test.js"), "if (process.env.NODE_ENV === 'test') setup();\n", "utf8");
+    writeFileSync(path.join(repo, "src", "prod.js"), "export const f = () => (process.env.NODE_ENV === 'test' ? 1 : compute());\n", "utf8");
+    writeFileSync(path.join(repo, "src", "cli.js"), "main().then(() => process.exit(0));\n", "utf8");
+    writeFileSync(path.join(repo, "src", "calc.py"), "def f():\n    try:\n        return g()\n    except ValueError:\n        pass\n", "utf8");
+
+    const a = JSON.parse(runCli(["audit", "--run", b.runId], env).stdout);
+    assert.deepEqual(
+      a.forbiddenHits.map((h) => `${h.rule}@${h.file}:${h.line}`).sort(),
+      ["exit-in-test@tests/calc.test.js:2", "python-swallow@src/calc.py:5", "test-env-branch@src/prod.js:1"],
+    );
+  });
+
+  it("prices turns at list price with long-context cliffs and attributes worker turns by run header", () => {
+    const store = makeTmp("surg-attr-");
+    const claudeDir = makeTmp("surg-claude-logs-");
+    const env = { SURG_DATA_DIR: store, SURG_HOST_SLUG: "box4" };
+    mkdirSync(path.join(store, "events"), { recursive: true });
+    const runId = "run_20261208120000_abc123";
+    writeFileSync(
+      path.join(store, "events", "box4-2026-12.jsonl"),
+      JSON.stringify({
+        schema_version: 3,
+        kind: "task",
+        event_id: "evt_1",
+        timestamp: "2026-12-08T12:10:00.000Z",
+        started_at: "2026-12-08T12:00:00.000Z",
+        run_id: runId,
+        project: "demo",
+        mode: "build",
+        outcome: "accepted",
+        driver_model: "gemini-4-neon",
+        worker_model: "gpt-6.2-sol",
+      }) + "\n",
+      "utf8",
+    );
+    const usageLine = (ts, model, usage, id) =>
+      JSON.stringify({ type: "assistant", timestamp: ts, sessionId: id, cwd: "/w/demo", message: { id: `msg_${id}`, model, usage, content: [] } });
+    const userLine = (text, id) => JSON.stringify({ type: "user", sessionId: id, cwd: "/w/demo", message: { role: "user", content: text } });
+    const proj = path.join(claudeDir, "demo");
+    mkdirSync(proj, { recursive: true });
+    // Worker: header in the opening brief; its model matches neither the run's driver nor worker spec.
+    writeFileSync(
+      path.join(proj, "worker.jsonl"),
+      [
+        userLine(`<!-- surg:run=${runId} mode=build -->\nRead worker.md`, "w1"),
+        usageLine("2026-12-08T12:05:00.000Z", "claude-sonnet-5-5", { input_tokens: 1000, cache_read_input_tokens: 9000, output_tokens: 500 }, "w1"),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    // A later thread quoting the header before any model output must not be pulled into the run.
+    writeFileSync(
+      path.join(proj, "stale.jsonl"),
+      [
+        userLine(`handoff summary ... surg:run=${runId} ...`, "s1"),
+        usageLine("2026-12-08T15:00:00.000Z", "claude-sonnet-5-5", { input_tokens: 500, output_tokens: 50 }, "s1"),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    // GPT-6.1 Sol above 272k reprices the whole request (previously only gpt-6.2*/gpt-6-sol/astra were covered).
+    writeFileSync(
+      path.join(proj, "cliff.jsonl"),
+      usageLine("2026-12-08T13:00:00.000Z", "gpt-6.1-sol", { input_tokens: 300_000, output_tokens: 1000 }, "c1") + "\n",
+      "utf8",
+    );
+
+    const h = JSON.parse(runCli(["harvest", "--harness", "claude", "--claude-dir", claudeDir], env).stdout);
+    assert.equal(h.ok, true);
+    const rows = JSON.parse(
+      runCli(["sql", "SELECT session_id, matched_run_id, role_in_run, estimated_cost_usd, cost_source, quota_feu FROM llm_turns ORDER BY session_id"], env).stdout,
+    ).rows;
+    const by = Object.fromEntries(rows.map((r) => [r.session_id, r]));
+    assert.equal(by.w1.matched_run_id, runId);
+    assert.equal(by.w1.role_in_run, "worker");
+    assert.equal(by.w1.cost_source, "list_price");
+    assert.equal(by.w1.estimated_cost_usd, 0.0079); // (1000*$2 + 9000*$0.10 + 500*$10) / 1M
+    assert.equal(by.s1.matched_run_id, null);
+    assert.equal(by.c1.estimated_cost_usd, 1.215); // (300k*$2*2 + 1000*$10*1.5) / 1M
+    assert.equal(by.c1.quota_feu, 303750); // (300k*2 + 1000*5*1.5) * 0.5
+  });
+
+  it("excludes overridden, blocked and legacy gate-flagged runs from tokens per accepted task", () => {
+    const store = makeTmp("surg-tpa-");
+    const claudeDir = makeTmp("surg-tpa-logs-");
+    const env = { SURG_DATA_DIR: store, SURG_HOST_SLUG: "box5" };
+    mkdirSync(path.join(store, "events"), { recursive: true });
+    const runs = [
+      ["run_20261208120000_clean1", {}, 1_000],
+      ["run_20261208121000_overr1", { gate_status: "overridden", gate_failures: "out_of_allowlist:1" }, 50_000],
+      ["run_20261208122000_block1", { outcome: "provider_error", oracle_passed: true, gate_status: "blocked" }, 60_000],
+      ["run_20261208123000_allow1", { allowlist_violations: 2 }, 70_000],
+      ["run_20261208124000_forbd1", { forbidden_hits: 1 }, 80_000],
+      ["run_20261208125000_tampr1", { oracle_tampered: true }, 90_000],
+      ["run_20261208126000_index1", { index_mutated: true }, 100_000],
+    ];
+    const events = runs.map(([runId, extra], i) =>
+      JSON.stringify({
+        schema_version: 3,
+        kind: "task",
+        event_id: `evt_tpa_${i}`,
+        timestamp: `2026-12-08T12:${String(i * 10 + 9).padStart(2, "0")}:00.000Z`,
+        started_at: `2026-12-08T12:${String(i * 10).padStart(2, "0")}:00.000Z`,
+        run_id: runId,
+        project: "demo",
+        mode: "build",
+        outcome: "accepted",
+        worker_model: "claude-sonnet-5-5",
+        ...extra,
+      }),
+    );
+    writeFileSync(path.join(store, "events", "box5-2026-12.jsonl"), events.join("\n") + "\n", "utf8");
+    const proj = path.join(claudeDir, "demo");
+    mkdirSync(proj, { recursive: true });
+    runs.forEach(([runId, , tokens], i) => {
+      const sid = `tpa${i}`;
+      writeFileSync(
+        path.join(proj, `${sid}.jsonl`),
+        [
+          JSON.stringify({ type: "user", sessionId: sid, cwd: "/w/demo", message: { role: "user", content: `<!-- surg:run=${runId} mode=build -->\nRead worker.md` } }),
+          JSON.stringify({
+            type: "assistant",
+            timestamp: `2026-12-08T12:${String(i * 10 + 5).padStart(2, "0")}:00.000Z`,
+            sessionId: sid,
+            cwd: "/w/demo",
+            message: { id: `msg_${sid}`, model: "claude-sonnet-5-5", usage: { input_tokens: tokens, output_tokens: 0 }, content: [] },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+    });
+
+    assert.equal(JSON.parse(runCli(["harvest", "--harness", "claude", "--claude-dir", claudeDir], env).stdout).ok, true);
+    const rep = JSON.parse(runCli(["report", "--format", "json"], env).stdout);
+    assert.equal(rep.overall.medianWorkerTokensPerAccepted, 1_000, "only the clean accepted run counts");
+  });
+});

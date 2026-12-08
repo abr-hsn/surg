@@ -1,4 +1,4 @@
-# surg (v3.2)
+# surg (v3.3)
 
 Always-on token-compression MCP server, dynamic single- or multi-provider T3 Code Driver/Worker orchestration, 1-word Ready/Idle State Capsule rotation, and 1-command 3-harness usage telemetry (**Claude Code**, **OpenAI Codex**, and **Google Antigravity**).
 

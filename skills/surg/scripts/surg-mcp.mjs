@@ -529,13 +529,13 @@ export function evaluatePulse({
   }
   const alarms = [];
   if (startupK != null && startupK >= 45) {
-    alarms.push(`STARTUP_BLOAT (${startupK}k on Turn 1): trim unused global MCP servers/plugin skills or stale handoff summaries to recover headroom.`);
+    alarms.push(`STARTUP_BLOAT (${startupK}k on Turn 1): run surg_gate(advise) to see what is loaded before trimming.`);
   }
   if (turns >= 3 && cachePct !== null && cachePct < 70) {
     alarms.push("CACHE_THRASH (<70%): avoid mid-thread effort/model flips, dynamic Token-0 strings, or >5m build stalls.");
   }
   if (isCodex && lastK >= 250) {
-    alarms.push("CLIFF_272K: at/near OpenAI 272k cliff (2x input/cache, 1.5x output); rotate via State Capsule now.");
+    alarms.push("CLIFF_272K: at/near OpenAI 272k cliff (API list price 2x input above it); rotate via State Capsule now.");
   }
   if (m.includes("haiku") && lastK >= 90) {
     alarms.push("CLIFF_100K: at/near Claude Haiku 100k cliff (5x all tokens); rotate or switch tier now.");
@@ -571,12 +571,33 @@ export function formatPassivePulseFooter(pulse) {
   if (pulse.status !== "red" && criticalAlarms.length === 0) return "";
   const growth = pulse.startup_ctx_k != null ? ` (+${pulse.delta_ctx_k}k from ${pulse.startup_ctx_k}k)` : "";
   const alarmTag = criticalAlarms.length ? ` | ${criticalAlarms[0].split(":")[0]}` : "";
-  return `\n[SURG PULSE ${pulse.status.toUpperCase()} | ${pulse.last_ctx_k}k${growth} · ${pulse.turns}t${alarmTag} | Pause at next clean boundary and offer 'rotate' or 'rotate <next task>']`;
+  return `\n[SURG PULSE ${pulse.status.toUpperCase()} | ${pulse.last_ctx_k}k${growth} · ${pulse.turns} calls${alarmTag} | Pause at next clean boundary and offer 'rotate' or 'rotate <next task>']`;
 }
 
-function readActiveSessionPulse() {
+// Claude Code and Codex both identify the calling session. Reading "the newest log on disk" instead
+// reports whichever other session wrote last.
+function callerLog(home, { client, meta }) {
+  const thread = meta?.threadId || meta?.["x-codex-turn-metadata"]?.thread_id;
+  if (thread) {
+    const file = findNewestLog([path.join(home, ".codex", "sessions")], (n) => n.endsWith(`${thread}.jsonl`), 4);
+    return { harness: "codex", file };
+  }
+  if (client === "claude-code") {
+    const id = process.env.CLAUDE_CODE_SESSION_ID;
+    const file = id ? findNewestLog([path.join(home, ".claude", "projects")], (n) => n === `${id}.jsonl`, 4) : null;
+    return { harness: "claude", file };
+  }
+  return null;
+}
+
+function readActiveSessionPulse(caller = {}) {
   const home = os.homedir();
-  const candidates = [
+  const own = callerLog(home, caller);
+  if (own && !own.file) {
+    const action = "Could not find this session's log, so there is no context reading.";
+    return { active: null, pulse: { ...evaluatePulse({ harness: own.harness }), status: "unknown", action } };
+  }
+  const candidates = own ? [own] : [
     {
       harness: "antigravity",
       file: findNewestLog([path.join(home, ".t3", "userdata", "providers", "antigravity")], (n) => n === "transcript.jsonl", 6),
@@ -590,7 +611,7 @@ function readActiveSessionPulse() {
       file: findNewestLog([path.join(home, ".codex", "sessions")], (n) => n.endsWith(".jsonl"), 4),
     },
   ]
-    .filter((c) => c.file)
+    .filter((c) => c.file && (own || !caller.client || c.harness === "antigravity"))
     .sort((a, b) => b.file.mtimeMs - a.file.mtimeMs);
 
   const active = candidates[0];
@@ -659,24 +680,25 @@ function readActiveSessionPulse() {
   return { active, pulse };
 }
 
-let passivePulseCache = { checkedAt: 0, footer: "" };
-function getPassivePulseFooter() {
+let passivePulseCache = { key: "", checkedAt: 0, footer: "" };
+function getPassivePulseFooter(caller) {
   if (process.env.SURG_DISABLE_PASSIVE_PULSE === "1") return "";
   const now = Date.now();
-  if (now - passivePulseCache.checkedAt < 30_000) return passivePulseCache.footer;
+  const key = caller.meta?.threadId || "";
+  if (key === passivePulseCache.key && now - passivePulseCache.checkedAt < 30_000) return passivePulseCache.footer;
   let footer = "";
   try {
-    const { active, pulse } = readActiveSessionPulse();
+    const { active, pulse } = readActiveSessionPulse(caller);
     if (active && now - active.file.mtimeMs <= 180_000) {
       footer = formatPassivePulseFooter(pulse);
     }
   } catch {}
-  passivePulseCache = { checkedAt: now, footer };
+  passivePulseCache = { key, checkedAt: now, footer };
   return footer;
 }
 
-export function toolSessionPulse({ cwd, project }) {
-  const { pulse } = readActiveSessionPulse();
+export function toolSessionPulse({ cwd, project }, caller) {
+  const { pulse } = readActiveSessionPulse(caller);
 
   // Pull active repo gotchas via surg-bench lesson list (fast, compact)
   const targetProj = project || (cwd ? path.basename(path.resolve(cwd)) : null);
@@ -696,7 +718,7 @@ export function toolSessionPulse({ cwd, project }) {
 
   const startupPart = pulse.startup_ctx_k != null ? ` | startup=${pulse.startup_ctx_k}k (+${pulse.delta_ctx_k}k)` : "";
   const lines = [
-    `PULSE [${pulse.status.toUpperCase()}] harness=${pulse.harness}${pulse.model ? `/${pulse.model}` : ""} | turns=${pulse.turns} | last_ctx=${pulse.last_ctx_k}k (avg=${pulse.avg_ctx_k}k, peak=${pulse.peak_ctx_k}k)${startupPart} | cache=${pulse.cache_hit_pct ?? "—"}%`,
+    `PULSE [${pulse.status.toUpperCase()}] harness=${pulse.harness}${pulse.model ? `/${pulse.model}` : ""} | calls=${pulse.turns} | last_ctx=${pulse.last_ctx_k}k (avg=${pulse.avg_ctx_k}k, peak=${pulse.peak_ctx_k}k)${startupPart} | cache=${pulse.cache_hit_pct ?? "—"}%`,
     `ACTION: ${pulse.action}`,
   ];
   for (const a of pulse.alarms) lines.push(`ALARM: ${a}`);
@@ -785,7 +807,7 @@ const TOOLS = [
   },
   {
     name: "session_pulse",
-    description: "Live context-budget check (<10ms): returns current ctx k, turns, green/yellow/red capsule alert, and repo gotchas.",
+    description: "Live context-budget check (<10ms): returns current ctx k, model calls, green/yellow/red capsule alert, and repo gotchas.",
     inputSchema: {
       type: "object",
       properties: {
@@ -809,12 +831,14 @@ const TOOLS = [
   },
 ];
 
-function handleToolCall(name, args = {}) {
+let clientName = "";
+
+function handleToolCall(name, args = {}, caller = {}) {
   if (name === "code_outline") return toolCodeOutline(args);
   if (name === "read_slice") return toolReadSlice(args);
   if (name === "search_compact") return toolSearchCompact(args);
   if (name === "run_compact") return toolRunCompact(args);
-  if (name === "session_pulse") return toolSessionPulse(args);
+  if (name === "session_pulse") return toolSessionPulse(args, caller);
   if (name === "surg_gate") return toolSurgGate(args);
   return { isError: true, text: `Unknown tool: ${name}` };
 }
@@ -831,6 +855,7 @@ function handleMessage(req) {
   if (id === undefined || id === null) return;
 
   if (method === "initialize") {
+    clientName = params?.clientInfo?.name || "";
     const reqVer = params?.protocolVersion;
     const protocolVersion = ["2024-11-05", "2025-03-26", "2025-06-18"].includes(reqVer) ? reqVer : "2024-11-05";
     send({
@@ -858,8 +883,9 @@ function handleMessage(req) {
   if (method === "tools/call") {
     try {
       const toolName = params?.name;
-      const res = handleToolCall(toolName, params?.arguments || {});
-      const passiveFooter = !res.isError && toolName !== "session_pulse" ? getPassivePulseFooter() : "";
+      const caller = { client: clientName, meta: params?._meta };
+      const res = handleToolCall(toolName, params?.arguments || {}, caller);
+      const passiveFooter = !res.isError && toolName !== "session_pulse" ? getPassivePulseFooter(caller) : "";
       send({
         jsonrpc: "2.0",
         id,

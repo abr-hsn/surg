@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -215,5 +215,58 @@ describe("surg-mcp token-compression tools", () => {
     });
     assert.equal(codexCap.status, "red");
     assert.match(formatPassivePulseFooter(codexCap), /SURG PULSE RED.*76k/);
+  });
+});
+
+describe("session_pulse reads the caller's own session", () => {
+  const dirs = [];
+  afterEach(() => {
+    while (dirs.length) rmSync(dirs.pop(), { recursive: true, force: true });
+  });
+
+  function fakeHome() {
+    const home = mkdtempSync(path.join(os.tmpdir(), "surg-home-"));
+    dirs.push(home);
+    const claude = path.join(home, ".claude", "projects", "p");
+    const codex = path.join(home, ".codex", "sessions", "2026", "12", "10");
+    mkdirSync(claude, { recursive: true });
+    mkdirSync(codex, { recursive: true });
+    const cl = (ctx) => JSON.stringify({ type: "assistant", message: { model: "claude-opus-5-5", usage: { input_tokens: ctx } } }) + "\n";
+    const cx = (ctx) => JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { input_tokens: ctx } } } }) + "\n";
+    // Written in this order so another session's log is always the newest on disk.
+    writeFileSync(path.join(claude, "mine.jsonl"), cl(20_000));
+    writeFileSync(path.join(codex, "rollout-x-thread-mine.jsonl"), cx(30_000));
+    writeFileSync(path.join(claude, "other.jsonl"), cl(200_000));
+    writeFileSync(path.join(codex, "rollout-x-thread-other.jsonl"), cx(250_000));
+    const later = new Date(Date.now() + 5_000);
+    utimesSync(path.join(claude, "other.jsonl"), later, later);
+    utimesSync(path.join(codex, "rollout-x-thread-other.jsonl"), later, later);
+    return home;
+  }
+
+  function pulse(clientName, meta, env) {
+    const home = fakeHome();
+    const input = [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", clientInfo: { name: clientName } } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "session_pulse", arguments: {}, _meta: meta } },
+    ].map((m) => JSON.stringify(m)).join("\n") + "\n";
+    const res = spawnSync(process.execPath, [SERVER], {
+      input,
+      encoding: "utf8",
+      env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CODE_SESSION_ID: "", ...env },
+    });
+    return JSON.parse(res.stdout.trim().split("\n")[1]).result.content[0].text;
+  }
+
+  it("uses CLAUDE_CODE_SESSION_ID for Claude Code", () => {
+    assert.match(pulse("claude-code", {}, { CLAUDE_CODE_SESSION_ID: "mine" }), /harness=claude.*calls=1 .*last_ctx=20k/);
+  });
+
+  it("uses the thread id Codex sends with each call", () => {
+    assert.match(pulse("codex-mcp-client", { threadId: "thread-mine" }, {}), /harness=codex.*last_ctx=30k/);
+  });
+
+  it("says it cannot tell instead of reporting another session", () => {
+    assert.match(pulse("claude-code", {}, { CLAUDE_CODE_SESSION_ID: "gone" }), /PULSE \[UNKNOWN\]/);
   });
 });

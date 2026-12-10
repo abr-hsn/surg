@@ -533,6 +533,8 @@ CREATE TABLE IF NOT EXISTS llm_turns (
   bench_call_kind TEXT,
   rate_limit_primary_pct REAL,
   rate_limit_secondary_pct REAL,
+  rate_limit_primary_resets_at REAL,
+  rate_limit_secondary_resets_at REAL,
   quota_feu REAL
 );
 
@@ -698,6 +700,8 @@ function migrateSchema(db) {
   ensureColumn(db, "llm_turns", "rate_limit_primary_pct", "REAL");
   ensureColumn(db, "llm_turns", "rate_limit_secondary_pct", "REAL");
   ensureColumn(db, "llm_turns", "quota_feu", "REAL");
+  ensureColumn(db, "llm_turns", "rate_limit_primary_resets_at", "REAL");
+  ensureColumn(db, "llm_turns", "rate_limit_secondary_resets_at", "REAL");
 }
 
 function boolToInt(v) {
@@ -869,7 +873,8 @@ function ingestEventIntoDb(db, ev, sourceName) {
         context_window, tool_calls_count, bench_tool_calls, tool_names_json,
         is_bench_overhead, matched_run_id, role_in_run,
         estimated_cost_usd, cost_source, source_file,
-        origin, bench_call_kind, rate_limit_primary_pct, rate_limit_secondary_pct, quota_feu
+        origin, bench_call_kind, rate_limit_primary_pct, rate_limit_secondary_pct, quota_feu,
+        rate_limit_primary_resets_at, rate_limit_secondary_resets_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
@@ -879,7 +884,8 @@ function ingestEventIntoDb(db, ev, sourceName) {
         ?, ?, ?, ?,
         ?, ?, ?,
         ?, ?, ?,
-        ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?,
+        ?, ?
       )
       ON CONFLICT(turn_id) DO UPDATE SET
         project = COALESCE(excluded.project, llm_turns.project),
@@ -929,6 +935,8 @@ function ingestEventIntoDb(db, ev, sourceName) {
       ev.rate_limit_primary_pct ?? null,
       ev.rate_limit_secondary_pct ?? null,
       ev.quota_feu ?? null,
+      ev.rate_limit_primary_resets_at ?? null,
+      ev.rate_limit_secondary_resets_at ?? null,
     );
   } else if (ev.kind === "annotation") {
     const p = ev.patch || {};
@@ -1027,6 +1035,32 @@ function ingestEventIntoDb(db, ev, sourceName) {
   }
 }
 
+const turnSignature = (t) =>
+  [t.harness, t.timestamp, t.input_tokens || 0, t.cache_read_tokens || 0, t.cache_write_tokens || 0, t.output_tokens || 0].join("|");
+
+const isApiCall = (t) =>
+  t.model !== "<synthetic>" && (t.input_tokens || 0) + (t.cache_read_tokens || 0) + (t.cache_write_tokens || 0) + (t.output_tokens || 0) > 0;
+
+// Resumed sessions copy earlier responses, some events carry no usage, and rows harvested before a
+// rate existed have no price. Fix them in the derived database so every report and view agrees.
+function normalizeTurns(db, store) {
+  db.exec(`
+    DELETE FROM llm_turns WHERE model = '<synthetic>' OR input_tokens + cache_read_tokens + cache_write_tokens + output_tokens = 0;
+    DELETE FROM llm_turns WHERE rowid IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (
+      PARTITION BY harness, timestamp, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens
+      ORDER BY matched_run_id IS NULL, rowid) AS n FROM llm_turns) WHERE n > 1);
+  `);
+  const { models, quota_weights } = loadRatesConfig(store);
+  const update = db.prepare("UPDATE llm_turns SET estimated_cost_usd = ?, cost_source = ?, quota_feu = ? WHERE turn_id = ?");
+  db.exec("BEGIN");
+  for (const t of db.prepare("SELECT * FROM llm_turns WHERE estimated_cost_usd IS NULL OR quota_feu IS NULL").all()) {
+    const priced = t.estimated_cost_usd == null ? estimateTurnCostUsd(t, models) : { cost: t.estimated_cost_usd, source: t.cost_source };
+    const feu = t.quota_feu ?? computeQuotaFeuProxy(t, quota_weights);
+    if (priced.cost !== t.estimated_cost_usd || feu !== t.quota_feu) update.run(priced.cost, priced.source, feu, t.turn_id);
+  }
+  db.exec("COMMIT");
+}
+
 function syncDatabase(store, { rebuild = false } = {}) {
   const db = openDb(store, { rebuild });
   const shards = listShardFiles(store);
@@ -1077,6 +1111,7 @@ function syncDatabase(store, { rebuild = false } = {}) {
     db.close();
     throw err;
   }
+  normalizeTurns(db, store);
   return { db, filesScanned, linesIngested, corrupt, shardCount: shards.length };
 }
 
@@ -1563,7 +1598,8 @@ function parseCodexFile(filePath, sinceMs) {
       const last = info.last_token_usage || null;
       const tot = info.total_token_usage || null;
       const currentTotal = tot?.total_tokens ?? 0;
-      if (tot && currentTotal === prevTotalSum && (!last || (last.total_tokens || 0) === 0)) continue;
+      // cumulative totals grow on every model call, so an unchanged total is a repeat of the last event
+      if (tot && currentTotal === prevTotalSum && (currentTotal > 0 || !last?.total_tokens)) continue;
 
       let rawInput = 0;
       let cacheRead = 0;
@@ -1665,6 +1701,8 @@ function parseCodexFile(filePath, sinceMs) {
         bench_call_kind: isBench ? pendingBenchKind || "telemetry" : null,
         rate_limit_primary_pct: rlPrimary,
         rate_limit_secondary_pct: rlSecondary,
+        rate_limit_primary_resets_at: rl.primary?.resets_at ?? null,
+        rate_limit_secondary_resets_at: rl.secondary?.resets_at ?? null,
         explicit_run_id: pendingRunId || null,
       header_run_id: headerRunId,
       });
@@ -1887,6 +1925,88 @@ function defaultHarnessRoots(flags) {
     ? splitPaths(flags["antigravity-dir"])
     : [path.join(home, ".t3", "userdata", "providers", "antigravity"), path.join(home, ".gemini", "antigravity", "brain")];
   return { claudeRoots, codexRoots, agyRoots };
+}
+
+// Sizes of the blocks a log records before the first model call (estimated as characters / 4).
+// Tool definitions are not written to Claude logs, so whatever is left over is reported as unrecorded.
+function startupBlocks(harness, lines) {
+  const parts = new Map();
+  const add = (label, chars) => chars && parts.set(label, (parts.get(label) || 0) + chars);
+  const sizeOf = (list) => (list || []).reduce((n, x) => n + String(x?.content ?? x ?? "").length, 0);
+  const seen = new Set();
+  let baseChars = 0;
+  for (const raw of lines) {
+    let o;
+    try {
+      o = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (harness === "claude") {
+      if (o.type === "assistant" && o.message?.usage) {
+        const u = o.message.usage;
+        const total = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+        if (total) return { total, parts };
+      }
+      if (o.type === "user") add("first message", JSON.stringify(o.message?.content || "").length);
+      const att = o.attachment;
+      if (!att || seen.has(att.type)) continue;
+      seen.add(att.type);
+      if (att.type === "skill_listing") add("skill list", att.content?.length);
+      else if (att.type === "instructions") add("memory files", sizeOf(att.files));
+      else if (att.type === "mcp_instructions_delta") add("MCP server instructions", sizeOf(att.addedBlocks));
+      else if (att.type === "deferred_tools_delta") add("on-demand tool names", sizeOf(att.addedLines));
+      else if (att.type === "agent_listing_delta") add("agent list", sizeOf(att.addedLines));
+      else if (att.type === "prompt_snapshot") add("system prompt", sizeOf(att.systemPrompt));
+      continue;
+    }
+    const p = o.payload || {};
+    if (o.type === "session_meta") baseChars = String(p.base_instructions?.text || "").length;
+    else if (p.type === "token_count" && p.info?.last_token_usage) {
+      if (!parts.has("system prompt")) add("system prompt", baseChars);
+      return { total: p.info.last_token_usage.input_tokens || 0, parts };
+    } else if (p.type === "additional_tools") add("tool definitions", JSON.stringify(p.tools || []).length);
+    else if (p.type === "message" && p.role !== "assistant") {
+      for (const c of p.content || []) {
+        const text = c.text || "";
+        const label = text.startsWith("<skills_instructions>")
+          ? "skill list"
+          : text.startsWith("# AGENTS.md")
+            ? "memory files"
+            : text.startsWith("## Memory")
+              ? "memory summary"
+              : text.startsWith("<tools>")
+                ? "on-demand tool names"
+                : text.startsWith("You are ")
+                  ? "system prompt"
+                  : p.role === "user"
+                    ? "first message"
+                    : "other instructions";
+        add(label, text.length);
+      }
+    }
+  }
+  return null;
+}
+
+function describeStartup(harness, flags) {
+  const unmeasured = "Its logs do not record what is loaded, so there is no trim advice.";
+  if (harness !== "claude" && harness !== "codex") return unmeasured;
+  const roots = defaultHarnessRoots(flags);
+  const files = walkJsonlFiles(harness === "claude" ? roots.claudeRoots : roots.codexRoots, (n) => n.endsWith(".jsonl"), 5)
+    .filter((f) => !/[\\/]subagents[\\/]/.test(f))
+    .map((f) => ({ f, started: statSync(f).birthtimeMs }))
+    .sort((a, b) => b.started - a.started);
+  for (const { f } of files.slice(0, 5)) {
+    const found = startupBlocks(harness, readFileSync(f, "utf8").split("\n"));
+    if (!found?.parts.size) continue;
+    const k = (tokens) => `${Math.round(tokens / 100) / 10}k`;
+    const blocks = [...found.parts].map(([label, chars]) => [label, chars / 4]).sort((a, b) => b[1] - a[1]);
+    const rest = Math.max(0, found.total - blocks.reduce((n, [, t]) => n + t, 0));
+    const check = harness === "claude" ? "/context" : "codex debug prompt-input";
+    return `Latest session (${k(found.total)}): ${blocks.map(([label, t]) => `${label} ${k(t)}`).join(", ")}, ${k(rest)} not recorded in the log. Itemise with ${check} before trimming.`;
+  }
+  return unmeasured;
 }
 
 function matchTurnToTaskRun(turn, taskWindows) {
@@ -3017,6 +3137,7 @@ function cmdHarvest(flags) {
 
   // Load existing turn_ids, known repo_roots, and task time windows from SQLite
   const existingIds = new Set(db.prepare("SELECT turn_id FROM llm_turns").all().map((r) => r.turn_id));
+  const existingSignatures = new Set(db.prepare("SELECT * FROM llm_turns").all().map(turnSignature));
   const knownRepoRoots = [
     ...new Set(
       [
@@ -3105,8 +3226,10 @@ function cmdHarvest(flags) {
       }
 
       for (const turn of parsed) {
-        if (existingIds.has(turn.turn_id)) continue;
+        const signature = turnSignature(turn);
+        if (!isApiCall(turn) || existingIds.has(turn.turn_id) || existingSignatures.has(signature)) continue;
         existingIds.add(turn.turn_id);
+        existingSignatures.add(signature);
 
         const match = matchTurnToTaskRun(turn, taskWindows);
         const priced = estimateTurnCostUsd(turn, rates);
@@ -3439,6 +3562,18 @@ function summarizeTasks(tasks) {
   };
 }
 
+// The newest reading counts only until its window resets; an older peak says nothing about now.
+function currentQuota(turns, which, windowMs) {
+  let last = null;
+  for (const u of turns) {
+    if (typeof u[`rate_limit_${which}_pct`] === "number" && (!last || u.timestamp >= last.timestamp)) last = u;
+  }
+  if (!last) return { pct: null, asOf: null };
+  const resetsAt = last[`rate_limit_${which}_resets_at`];
+  const expired = resetsAt ? resetsAt * 1000 <= Date.now() : Date.now() - Date.parse(last.timestamp) > windowMs;
+  return { pct: expired ? null : last[`rate_limit_${which}_pct`], asOf: last.timestamp };
+}
+
 function summarizeUsageTurns(turns) {
   const net = {
     turns: 0,
@@ -3472,12 +3607,10 @@ function summarizeUsageTurns(turns) {
   let ctxSum = 0;
   let peakCtx = 0;
   const firstCtxBySession = new Map();
-  const rlPrim = [];
-  const rlSec = [];
+  const startupVals = [];
 
   for (const u of turns) {
-    if (typeof u.rate_limit_primary_pct === "number") rlPrim.push(u.rate_limit_primary_pct);
-    if (typeof u.rate_limit_secondary_pct === "number") rlSec.push(u.rate_limit_secondary_pct);
+    if (u.is_session_first) startupVals.push((u.input_tokens || 0) + (u.cache_read_tokens || 0) + (u.cache_write_tokens || 0));
     const rawTurnCtx = (u.input_tokens || 0) + (u.cache_read_tokens || 0) + (u.cache_write_tokens || 0);
     if (u.session_id && rawTurnCtx > 0) {
       const sk = `${u.harness || ""}:${u.session_id}`;
@@ -3529,9 +3662,12 @@ function summarizeUsageTurns(turns) {
   net.quotaFeuProxy = Math.round(net.quotaFeuProxy);
   overhead.costUsd = Math.round(overhead.costUsd * 10000) / 10000;
 
-  const startupVals = [...firstCtxBySession.values()];
+  startupVals.sort((a, b) => a - b);
   const startupMed = percentile(startupVals, 50);
   const startupMax = startupVals.length ? Math.max(...startupVals) : null;
+
+  const quota5h = currentQuota(turns, "primary", 5 * 3_600_000);
+  const quota7d = currentQuota(turns, "secondary", 7 * 86_400_000);
 
   return {
     grossTurns: net.turns + overhead.turns,
@@ -3539,6 +3675,7 @@ function summarizeUsageTurns(turns) {
     sessionsCount: firstCtxBySession.size,
     net,
     overhead,
+    startupSessions: startupVals.length,
     startupMedK: startupMed != null ? Math.round((startupMed / 1000) * 10) / 10 : null,
     startupMaxK: startupMax != null ? Math.round((startupMax / 1000) * 10) / 10 : null,
     avgCtxK: net.turns ? Math.round((ctxSum / net.turns / 1000) * 10) / 10 : null,
@@ -3549,8 +3686,9 @@ function summarizeUsageTurns(turns) {
     telemetryOverheadTokenPct: grossTotal > 0 ? Math.round((overhead.telemetryTokens / grossTotal) * 10000) / 100 : 0,
     gateOverheadTokenPct: grossTotal > 0 ? Math.round((overhead.gateTokens / grossTotal) * 10000) / 100 : 0,
     benchOverheadTurnPct: pct(overhead.turns, net.turns + overhead.turns),
-    rateLimitPrimaryMaxPct: rlPrim.length ? Math.max(...rlPrim) : null,
-    rateLimitSecondaryMaxPct: rlSec.length ? Math.max(...rlSec) : null,
+    rateLimitPrimaryPct: quota5h.pct,
+    rateLimitSecondaryPct: quota7d.pct,
+    rateLimitAsOf: quota5h.asOf,
   };
 }
 
@@ -3677,6 +3815,16 @@ function aggregateReport(flags) {
     return true;
   });
 
+  const seenSessions = new Set();
+  for (const u of turns) {
+    if (!u.session_id || u.is_sidechain) continue;
+    const key = `${u.harness}:${u.session_id}`;
+    if (!seenSessions.has(key)) {
+      seenSessions.add(key);
+      u.is_session_first = true;
+    }
+  }
+
   turns = turns.filter((u) => {
     if (!filterTs(u.timestamp)) return false;
     if (flags.project && (u.project || "").toLowerCase() !== String(flags.project).toLowerCase()) return false;
@@ -3790,7 +3938,7 @@ function renderText(r) {
     `Store: ${r.dataDir} (git=${r.gitTracked}, shards=${r.shardCount}) | Sessions: ${r.sessionsCount} | /surg Tasks: ${o.total} | LLM Turns: ${u.grossTurns}`,
   );
   out.push(
-    `Usage (NET):      turns=${u.net.turns} | total=${fmtTok(u.net.total)} (in=${fmtTok(u.net.input)}, cache_read=${fmtTok(u.net.cacheRead)} [${fmtPct(u.cacheReadPct)}], cache_write=${fmtTok(u.net.cacheWrite)}, out=${fmtTok(u.net.output)}, think=${fmtTok(u.net.thinking)}) | avg_ctx=${u.avgCtxK ?? "—"}k (peak ${u.peakCtxK ?? "—"}k) | est_cost=${fmtUsd(u.net.pricedTurns ? u.net.costUsd : null)}`,
+    `Usage (NET):      turns=${u.net.turns} | total=${fmtTok(u.net.total)} (in=${fmtTok(u.net.input)}, cache_read=${fmtTok(u.net.cacheRead)} [${fmtPct(u.cacheReadPct)}], cache_write=${fmtTok(u.net.cacheWrite)}, out=${fmtTok(u.net.output)}, think=${fmtTok(u.net.thinking)}) | avg_ctx=${u.avgCtxK ?? "—"}k (peak ${u.peakCtxK ?? "—"}k) | est_cost=${fmtUsd(u.net.pricedTurns ? u.net.costUsd : null)} (${u.net.pricedTurns}/${u.net.turns} calls priced)`,
   );
   out.push(
     `Usage (OVERHEAD): total=${u.benchOverheadTokenPct}% gross (${u.overhead.turns}t) | gates=${u.gateOverheadTokenPct}% (${u.overhead.gateTurns}t) | telemetry=${u.telemetryOverheadTokenPct}% (${u.overhead.telemetryTurns}t) | med_cli_runtime=${fmtMs(o.medianToolOverheadMs)}`,
@@ -3847,7 +3995,7 @@ function renderMarkdown(r) {
     ``,
     `- **Generated:** ${r.generatedAt}`,
     `- **Store:** \`${r.dataDir}\` (git-tracked: ${r.gitTracked}, shards: ${r.shardCount})`,
-    `- **Net Usage:** ${u.net.turns} turns · **${fmtTok(u.net.total)}** tokens (in: ${fmtTok(u.net.input)}, cache read: ${fmtTok(u.net.cacheRead)} [${fmtPct(u.cacheReadPct)}], cache write: ${fmtTok(u.net.cacheWrite)}, out: ${fmtTok(u.net.output)}, thinking: ${fmtTok(u.net.thinking)}) · Est. cost: ${fmtUsd(u.net.pricedTurns ? u.net.costUsd : null)}`,
+    `- **Net Usage:** ${u.net.turns} turns · **${fmtTok(u.net.total)}** tokens (in: ${fmtTok(u.net.input)}, cache read: ${fmtTok(u.net.cacheRead)} [${fmtPct(u.cacheReadPct)}], cache write: ${fmtTok(u.net.cacheWrite)}, out: ${fmtTok(u.net.output)}, thinking: ${fmtTok(u.net.thinking)}) · Est. cost: ${fmtUsd(u.net.pricedTurns ? u.net.costUsd : null)} (${u.net.pricedTurns}/${u.net.turns} calls priced)`,
     `- **Benchmark Overhead:** ${u.overhead.turns} turns (${fmtPct(u.benchOverheadTurnPct)}) · ${fmtTok(u.overhead.total)} tokens (**${u.benchOverheadTokenPct}%** of gross) · Median CLI runtime: ${fmtMs(o.medianToolOverheadMs)}`,
     `- **/surg Tasks (n=${o.total}):** Builds=${o.buildsCount} · 1st-Pass=${fmtPct(o.buildFirstPassPct)} · Step-0=${fmtPct(o.step0StopPct)} · Escalations=${fmtPct(o.escalationPct)} · LOC=+${o.totalLinesAdded}/-${o.totalLinesRemoved}`,
     ``,
@@ -4012,7 +4160,7 @@ function renderHtml(r) {
     <div class="kpi"><div class="l">Net Tokens</div><div class="v">${fmtTok(u.net.total)}</div></div>
     <div class="kpi"><div class="l">Cache Read %</div><div class="v">${fmtPct(u.cacheReadPct)}</div></div>
     <div class="kpi"><div class="l">Bench Overhead %</div><div class="v">${u.benchOverheadTokenPct}%</div></div>
-    <div class="kpi"><div class="l">Net Est. Cost</div><div class="v">${fmtUsd(u.net.pricedTurns ? u.net.costUsd : null)}</div></div>
+    <div class="kpi"><div class="l">Net Est. Cost (${u.net.pricedTurns}/${u.net.turns} calls priced)</div><div class="v">${fmtUsd(u.net.pricedTurns ? u.net.costUsd : null)}</div></div>
     <div class="kpi"><div class="l">/surg Tasks</div><div class="v">${o.total}</div></div>
     <div class="kpi"><div class="l">Build 1st-Pass</div><div class="v">${fmtPct(o.buildFirstPassPct)}</div></div>
     <div class="kpi"><div class="l">Gate-Flagged Runs</div><div class="v">${o.gateFlaggedRuns}</div></div>
@@ -4188,24 +4336,18 @@ function cmdAdvise(flags) {
 
   // 2. Context hygiene, startup bloat, cache-thrash & provider cliff advice (turn-level n is large right away!)
   for (const [harness, u] of Object.entries(r.usageByHarness)) {
-    if (u.sessionsCount >= 3 && u.startupMedK != null && u.startupMedK >= 30) {
-      const hint =
-        harness === "claude"
-          ? "Trim unused global MCP servers (~/.claude.json) and synced plugin skills, and avoid full_thread_summary provider handoffs."
-          : harness === "codex"
-            ? "Trim bloated Codex MEMORY_SUMMARY and unused ~/.codex/config.toml MCP servers to preserve <=75k headroom."
-            : "Audit global MCP tool schemas, plugins, and rules to shrink Turn-1 baseline.";
+    if (u.startupSessions >= 3 && u.startupMedK != null && u.startupMedK >= 30) {
       recommendations.push({
         category: "startup_bloat",
         confidence: u.startupMedK >= 50 ? "high" : "medium",
-        action: `${harness} starts at ${u.startupMedK}k median on Turn 1 (max ${u.startupMaxK}k across ${u.sessionsCount} sessions). ${hint}`,
+        action: `${harness} sessions: ${u.startupMedK}k median on Turn 1 (max ${u.startupMaxK}k, ${u.startupSessions} sessions). ${describeStartup(harness, flags)}`,
       });
     }
     if (u.net.turns >= 20 && u.avgCtxK != null && u.avgCtxK > 85) {
       recommendations.push({
         category: "context_hygiene",
         confidence: "high",
-        action: `${harness} pool averages ${u.avgCtxK}k ctx/turn (peak ${u.peakCtxK}k across ${u.net.turns} turns). Trigger 'surg-bench.mjs capsule' at verified batch boundaries (>25 Driver turns or >85k ctx) to stay below Context Rot & cliffs.`,
+        action: `${harness} pool averages ${u.avgCtxK}k ctx per model call (peak ${u.peakCtxK}k across ${u.net.turns} calls). Trigger 'surg-bench.mjs capsule' at verified batch boundaries (>25 Driver turns or >85k ctx) to stay below Context Rot & cliffs.`,
       });
     }
     if (u.net.turns >= 10 && u.cacheReadPct != null && u.cacheReadPct < 70) {
@@ -4219,14 +4361,14 @@ function cmdAdvise(flags) {
       recommendations.push({
         category: "pricing_cliff",
         confidence: "high",
-        action: `Codex peaked at ${u.peakCtxK}k ctx (near/past OpenAI's 272k 2x input / 1.5x output cliff). Rotate Codex workers via State Capsule at <=75k.`,
+        action: `Codex peaked at ${u.peakCtxK}k ctx (over 272k, OpenAI API list price is 2x input / 1.5x output; a ChatGPT plan has no per-token bill and surg has not measured a quota effect). Rotate Codex workers via State Capsule at <=75k.`,
       });
     }
-    if (u.rateLimitPrimaryMaxPct != null && u.rateLimitPrimaryMaxPct >= 70) {
+    if (u.rateLimitPrimaryPct != null && u.rateLimitPrimaryPct >= 70) {
       recommendations.push({
         category: "quota_balance",
         confidence: "high",
-        action: `${harness} 5h quota hit ${u.rateLimitPrimaryMaxPct}% peak (7d=${u.rateLimitSecondaryMaxPct ?? "—"}%). Route next worker batch to an alternate provider pool.`,
+        action: `${harness} 5h quota is at ${u.rateLimitPrimaryPct}% (7d=${u.rateLimitSecondaryPct ?? "—"}%, read ${u.rateLimitAsOf}). Route next worker batch to an alternate provider pool.`,
       });
     }
   }
@@ -4261,7 +4403,7 @@ function cmdAdvise(flags) {
     recommendations.push({
       category: "reliability",
       confidence: "high",
-      action: `${r.overall.providerErrors} provider error(s) recorded. Enforce the 25-turn worker soft cap, chunk by testable behavior, and use cross-family 2nd-strike retry before inline escalation.`,
+      action: `${r.overall.providerErrors} provider error(s) recorded (surg stores no cause). Enforce the 25-turn worker soft cap, chunk by testable behavior, and use cross-family 2nd-strike retry before inline escalation.`,
     });
   }
 
@@ -4328,7 +4470,7 @@ function cmdEvolve(flags) {
     proposals.push({
       id: "prop-cliff-272k",
       priority: "P0",
-      evidence: `Codex peaked at ${r.usageByHarness.codex.peakCtxK}k ctx (OpenAI 272k cliff doubles input/cache and 1.5x output).`,
+      evidence: `Codex peaked at ${r.usageByHarness.codex.peakCtxK}k ctx (above 272k the API list price doubles for input and is 1.5x for output; not a bill on a ChatGPT plan).`,
       action: "Cap Codex worker segments at <=75k via State Capsules and 25-turn soft cap.",
       safeToAutoApply: false,
     });
@@ -4445,8 +4587,8 @@ function cmdStats(flags) {
       cacheReadPct: s.cacheReadPct,
       gateOverheadPct: s.gateOverheadTokenPct,
       telemetryOverheadPct: s.telemetryOverheadTokenPct,
-      rateLimitPrimaryMaxPct: s.rateLimitPrimaryMaxPct,
-      rateLimitSecondaryMaxPct: s.rateLimitSecondaryMaxPct,
+      rateLimitPrimaryPct: s.rateLimitPrimaryPct,
+      rateLimitSecondaryPct: s.rateLimitSecondaryPct,
       feuProxy: s.net.quotaFeuProxy,
     };
   }
@@ -4507,8 +4649,8 @@ function cmdStats(flags) {
   ];
   for (const [h, p] of Object.entries(pools)) {
     const rl =
-      p.rateLimitPrimaryMaxPct != null || p.rateLimitSecondaryMaxPct != null
-        ? ` rl=${p.rateLimitPrimaryMaxPct ?? "—"}%/${p.rateLimitSecondaryMaxPct ?? "—"}%`
+      p.rateLimitPrimaryPct != null || p.rateLimitSecondaryPct != null
+        ? ` rl=${p.rateLimitPrimaryPct ?? "—"}%/${p.rateLimitSecondaryPct ?? "—"}%`
         : "";
     const t1 = p.startupMedK != null ? ` t1_med=${String(p.startupMedK + "k").padEnd(6)}` : "";
     out.push(
@@ -4784,8 +4926,8 @@ function cmdMaintain(flags) {
           peakCtxK: s.peakCtxK,
           cacheReadPct: s.cacheReadPct,
           feuProxy: s.net.quotaFeuProxy,
-          rlPrimaryPct: s.rateLimitPrimaryMaxPct,
-          rlSecondaryPct: s.rateLimitSecondaryMaxPct,
+          rlPrimaryPct: s.rateLimitPrimaryPct,
+          rlSecondaryPct: s.rateLimitSecondaryPct,
         },
       ]),
     ),

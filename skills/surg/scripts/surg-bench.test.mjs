@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, utimesSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -1275,5 +1275,143 @@ describe("surg-bench v3.2 audit follow-ups", () => {
     assert.equal(JSON.parse(runCli(["harvest", "--harness", "claude", "--claude-dir", claudeDir], env).stdout).ok, true);
     const rep = JSON.parse(runCli(["report", "--format", "json"], env).stdout);
     assert.equal(rep.overall.medianWorkerTokensPerAccepted, 1_000, "only the clean accepted run counts");
+  });
+});
+
+describe("measurement accuracy", () => {
+  const ago = (ms) => new Date(Date.now() - ms).toISOString();
+  const HOUR = 3_600_000;
+  const DAY = 24 * HOUR;
+  const turn = (id, sid, ts, ctx, extra = {}) => ({
+    schema_version: 3,
+    kind: "llm_turn",
+    turn_id: id,
+    timestamp: ts,
+    harness: "claude",
+    session_id: sid,
+    model: "claude-opus-5-5",
+    input_tokens: ctx,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
+    output_tokens: 100,
+    total_tokens: ctx + 100,
+    is_bench_overhead: 0,
+    ...extra,
+  });
+  function storeWith(turns) {
+    const store = makeTmp("surg-acc-");
+    mkdirSync(path.join(store, "events"), { recursive: true });
+    writeFileSync(path.join(store, "events", "box-2026-12.jsonl"), turns.map((t) => JSON.stringify(t)).join("\n") + "\n", "utf8");
+    return { SURG_DATA_DIR: store, SURG_HOST_SLUG: "box" };
+  }
+  const report = (env, ...args) => JSON.parse(runCli(["report", "--format", "json", ...args], env).stdout);
+
+  it("takes the true median of Turn-1 sizes, not the middle session by date", () => {
+    const env = storeWith([
+      turn("a", "s1", ago(3 * DAY), 80_000),
+      turn("b", "s2", ago(2 * DAY), 40_000),
+      turn("c", "s3", ago(1 * DAY), 60_000),
+    ]);
+    assert.equal(report(env).usageByHarness.claude.startupMedK, 60);
+  });
+
+  it("does not count a mid-session call as Turn 1 when the session began before the window", () => {
+    const env = storeWith([
+      turn("a", "old", ago(40 * DAY), 30_000),
+      turn("b", "old", ago(1 * DAY), 300_000),
+      turn("c", "new", ago(1 * DAY), 50_000),
+    ]);
+    const claude = report(env, "--since", "14d").usageByHarness.claude;
+    assert.equal(claude.startupMedK, 50);
+    assert.equal(claude.startupMaxK, 50);
+  });
+
+  it("drops empty and copied rows, and prices rows harvested without a price", () => {
+    const ts = ago(DAY);
+    const env = storeWith([
+      turn("a", "s1", ts, 1_000_000, { estimated_cost_usd: null }),
+      turn("a-copy", "s1-resumed", ts, 1_000_000, { estimated_cost_usd: null }),
+      turn("empty", "s2", ts, 0, { output_tokens: 0, total_tokens: 10_766 }),
+      turn("synth", "s3", ts, 5, { model: "<synthetic>" }),
+    ]);
+    const claude = report(env).usageByHarness.claude;
+    assert.equal(claude.net.turns, 1);
+    assert.equal(claude.net.pricedTurns, 1);
+    assert.equal(claude.net.costUsd, 4.002);
+  });
+
+  it("reports the current quota, never a peak from a window that has since reset", () => {
+    const codex = (id, ts, pct, extra = {}) =>
+      turn(id, "cx", ts, 1_000, { harness: "codex", model: "gpt-6.2-sol", rate_limit_primary_pct: pct, rate_limit_secondary_pct: pct, ...extra });
+    const expired = storeWith([
+      codex("a", ago(9 * DAY), 95),
+      codex("b", ago(2 * HOUR), 80, { rate_limit_primary_resets_at: Math.floor(Date.now() / 1000) - 60, rate_limit_secondary_resets_at: Math.floor(Date.now() / 1000) - 60 }),
+    ]);
+    assert.equal(report(expired).usageByHarness.codex.rateLimitPrimaryPct, null);
+    assert.equal(report(expired).usageByHarness.codex.rateLimitSecondaryPct, null);
+    const advice = JSON.parse(runCli(["advise", "--format", "json"], expired).stdout);
+    assert.equal(advice.recommendations.some((r) => r.category === "quota_balance"), false);
+
+    const live = storeWith([codex("a", ago(2 * HOUR), 95), codex("b", ago(HOUR), 72)]);
+    assert.equal(report(live).usageByHarness.codex.rateLimitPrimaryPct, 72);
+  });
+
+  it("builds startup advice from what the newest log actually holds", () => {
+    const logs = makeTmp("surg-claude-logs-");
+    mkdirSync(path.join(logs, "p"), { recursive: true });
+    const att = (attachment) => JSON.stringify({ type: "attachment", attachment });
+    writeFileSync(
+      path.join(logs, "p", "s.jsonl"),
+      [
+        att({ type: "skill_listing", content: "x".repeat(40_000) }),
+        att({ type: "instructions", files: [{ type: "User", content: "y".repeat(4_000) }] }),
+        JSON.stringify({ type: "assistant", timestamp: ago(HOUR), message: { model: "claude-opus-5-5", usage: { input_tokens: 60_000, output_tokens: 1 } } }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const env = storeWith([turn("a", "s1", ago(DAY), 60_000), turn("b", "s2", ago(2 * DAY), 60_000), turn("c", "s3", ago(3 * DAY), 60_000)]);
+    const advice = JSON.parse(runCli(["advise", "--format", "json", "--claude-dir", logs], env).stdout);
+    const rec = advice.recommendations.find((r) => r.category === "startup_bloat");
+    assert.match(rec.action, /skill list 10k/);
+    assert.match(rec.action, /memory files 1k/);
+    assert.match(rec.action, /49k not recorded/);
+    assert.doesNotMatch(rec.action, /Trim unused global MCP/);
+  });
+
+  it("describes the session that started last, not the one written to last", () => {
+    const logs = makeTmp("surg-claude-logs-");
+    mkdirSync(path.join(logs, "p"), { recursive: true });
+    const log = (name, chars) => {
+      const file = path.join(logs, "p", name);
+      writeFileSync(
+        file,
+        [
+          JSON.stringify({ type: "attachment", attachment: { type: "skill_listing", content: "x".repeat(chars) } }),
+          JSON.stringify({ type: "assistant", timestamp: ago(HOUR), message: { model: "claude-opus-5-5", usage: { input_tokens: 60_000, output_tokens: 1 } } }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      return file;
+    };
+    const older = log("older.jsonl", 40_000);
+    log("newer.jsonl", 20_000);
+    utimesSync(older, new Date(Date.now() + HOUR), new Date(Date.now() + HOUR));
+    const env = storeWith([turn("a", "s1", ago(DAY), 60_000), turn("b", "s2", ago(2 * DAY), 60_000), turn("c", "s3", ago(3 * DAY), 60_000)]);
+    const advice = JSON.parse(runCli(["advise", "--format", "json", "--claude-dir", logs], env).stdout);
+    assert.match(advice.recommendations.find((r) => r.category === "startup_bloat").action, /skill list 5k/);
+  });
+
+  it("counts a repeated Codex token event once", () => {
+    const logs = makeTmp("surg-codex-logs-");
+    const usage = (n) => ({ input_tokens: n, output_tokens: 1, total_tokens: n + 1 });
+    const count = (ts) => JSON.stringify({ type: "event_msg", timestamp: ts, payload: { type: "token_count", info: { last_token_usage: usage(1_000), total_token_usage: usage(1_000) } } });
+    writeFileSync(
+      path.join(logs, "rollout-rep.jsonl"),
+      [JSON.stringify({ type: "session_meta", payload: { session_id: "rep" } }), count(ago(2 * HOUR)), count(ago(HOUR))].join("\n") + "\n",
+      "utf8",
+    );
+    const none = makeTmp("surg-none-");
+    const out = JSON.parse(runCli(["harvest", "--since", "all", "--codex-dir", logs, "--claude-dir", none, "--antigravity-dir", none], storeWith([])).stdout);
+    assert.equal(out.newTurnsWritten, 1);
   });
 });
